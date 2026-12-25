@@ -42,6 +42,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
+#include "iomfb-dfb.h"
 #include "iomfb_h17p.h"
 #include "iomfb_internal.h"
 #include "iomfb_v27.h"
@@ -988,6 +989,29 @@ static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
 }
 
+/* KWin can put a cursor-sized framebuffer on the primary plane. */
+static void v27_idle_skips_partial_surface_test(struct kunit *test)
+{
+	struct dcp_rect full = { .w = 2560, .h = 1600 };
+	struct dcp_rect below_notch = { .y = 64, .w = 2560, .h = 1600 };
+	struct dcp_rect cursor_src = { .w = 55, .h = 55 };
+	struct dcp_rect cursor_dst = { .x = 1252, .y = 836, .w = 55, .h = 55 };
+	struct dcp_rect narrow = { .w = 2559, .h = 1600 };
+	struct dcp_rect low = { .w = 2560, .h = 1599 };
+	struct drm_crtc_state cs = {};
+
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1600;
+	cs.adjusted_mode = cs.mode;
+
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &full));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &full, &below_notch));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &cursor_src,
+								    &cursor_dst));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &narrow, &narrow));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &low, &low));
+}
+
 struct v27_dirtyfb_test {
 	struct drm_device drm;
 	struct apple_dcp dcp;
@@ -1484,8 +1508,10 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 	/* External pipes keep their path. */
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	if (IS_ENABLED(CONFIG_APPLE_T8122_FW26)) {
+		dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	}
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
 	dcp->panel_identity = NULL;
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
@@ -2137,7 +2163,12 @@ struct v27_panel_curve_wire {
 	u32 set_status;
 	unsigned int get_calls;
 	unsigned int set_calls;
-	u64 set_masks[4];
+	u64 set_masks[8];
+	u32 set_stages[8];
+	u32 set_types[8];
+	u32 set_params[8][5];
+	/* Refuse this A119 call, counted from 1. */
+	unsigned int refuse_call;
 	u32 last_in_len;
 	u32 last_out_len;
 	u32 last_block_type;
@@ -2183,13 +2214,19 @@ static int v27_panel_curve_send(struct apple_dcp *dcp, u8 endpoint, u64 message)
 		put_unaligned_le32(w->reply_version, out);
 		put_unaligned_le32(w->reply_curve_type, out + 8);
 	} else if (!memcmp(hdr->tag, "911A", 4)) {
-		if (w->set_calls < ARRAY_SIZE(w->set_masks))
+		if (w->set_calls < ARRAY_SIZE(w->set_masks)) {
 			w->set_masks[w->set_calls] = get_unaligned_le64(in + 0x20);
+			w->set_stages[w->set_calls] = get_unaligned_le64(in + 0x18);
+			w->set_types[w->set_calls] = get_unaligned_le32(in + 0x5c);
+			for (int i = 0; i < 5; i++)
+				w->set_params[w->set_calls][i] =
+					get_unaligned_le32(in + 0x60 + 4 * i);
+		}
 		w->set_calls++;
 		w->last_data_size = get_unaligned_le64(in + 0x1054);
 		w->last_curve_version = get_unaligned_le32(in + 0x54);
 		w->last_curve_type = get_unaligned_le32(in + 0x5c);
-		put_unaligned_le32(w->set_status, out);
+		put_unaligned_le32(w->set_calls == w->refuse_call ? 1 : w->set_status, out);
 	} else {
 		return 0;
 	}
@@ -2324,6 +2361,95 @@ static void v27_panel_curve_clear_error_once_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->set_calls, 3U);
 }
 
+static void v27_expect_curve(struct kunit *test, const struct v27_panel_curve_wire *w,
+			     unsigned int call, u32 stage, u64 mask, u32 type)
+{
+	KUNIT_EXPECT_EQ(test, w->set_stages[call], stage);
+	KUNIT_EXPECT_EQ(test, w->set_masks[call], mask);
+	KUNIT_EXPECT_EQ(test, w->set_types[call], type);
+}
+
+/* PQ sets the blend and output curves; the next mode set clears both once. */
+static void v27_pq_curves_set_clear_test(struct kunit *test)
+{
+	/* 2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045 */
+	static const u32 srgb[] = { 0x4019999a, 0x3f72a76e, 0x3d558919, 0x3d9e8391, 0x3d25aee6 };
+	static const u32 none[5];
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	/* No PQ mode was set: an SDR mode set sends nothing. */
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 2U);
+	v27_expect_curve(test, w, 0, 0xc, 7, 4);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[0], srgb, sizeof(srgb));
+	v27_expect_curve(test, w, 1, 0xf, 7, 6);
+	KUNIT_EXPECT_MEMEQ(test, w->set_params[1], none, sizeof(none));
+	KUNIT_EXPECT_EQ(test, w->last_block_type, 0x34U);
+	KUNIT_EXPECT_EQ(test, w->last_param_count, 4U);
+	KUNIT_EXPECT_EQ(test, w->last_data_size, 0x290ULL);
+	KUNIT_EXPECT_EQ(test, w->last_curve_version, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 2, 0xf, 7, 0);
+	v27_expect_curve(test, w, 3, 0xf, 1, 0);
+	v27_expect_curve(test, w, 4, 0xc, 7, 0);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 6U);
+}
+
+/* A lone blend curve garbles the picture: a refused output curve removes it. */
+static void v27_pq_curves_refused_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->refuse_call = 2;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_ASSERT_EQ(test, w->set_calls, 6U);
+	v27_expect_curve(test, w, 5, 0xc, 1, 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Curves that may be left behind fail the mode set and are cleared later. */
+static void v27_pq_curves_clear_error_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	w->set_status = 1;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, dcp->pq_curves);
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), -EREMOTEIO);
+
+	w->set_status = 0;
+	KUNIT_EXPECT_EQ(test, dcp_clear_pq_curves(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
+/* Without the block methods or a queue the firmware's own mode stays. */
+static void v27_pq_curves_unsupported_test(struct kunit *test)
+{
+	struct v27_panel_curve_wire *w = v27_panel_curve_init(test);
+	struct apple_dcp *dcp = &w->dcp;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.3.0");
+	KUNIT_EXPECT_EQ(test, dcp_set_pq_curves(dcp), 0);
+	KUNIT_EXPECT_EQ(test, w->set_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp->pq_curves);
+}
+
 static void v27_external_backlight_update_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -2364,11 +2490,11 @@ static void v27_panel_edr_wind_down_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 	WRITE_ONCE(dcp->edr_wind_down, true);
 
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->edr_wind_down));
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
@@ -2389,7 +2515,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2407,7 +2533,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	/* Wake presents before D598 hold brightness at SDR white and EDR at 1.0. */
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 1);
@@ -2429,7 +2555,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
 	KUNIT_EXPECT_EQ(test, swap.edr_scale, dcp_binary64_ratio(1, 1));
@@ -2439,7 +2565,7 @@ static void v27_panel_edr_hold_until_backlight_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_ramping));
@@ -2453,7 +2579,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->output_edr = true;
 	dcp->edr_hm = 11594;
-	dcp->edr_sdr = 138;
+	dcp->edr_sdr = 138 * DCP_BL_NIT;
 	dcp->edr_sent = true;
 
 	iomfb_edr_poweroff_v27(dcp);
@@ -2471,7 +2597,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp->edr_restart);
 
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.brightness_update, 1);
 	KUNIT_EXPECT_EQ(test, swap.brightness_nits, dcp_binary64_ratio(138, 1));
@@ -2484,7 +2610,7 @@ static void v27_panel_edr_s2idle_zero_before_d598_test(struct kunit *test)
 
 	dcp->edr_step = ktime_sub_ms(ktime_get(), 100);
 	memset(&swap, 0, sizeof(swap));
-	dcp_edr_prepare_v27(dcp, &swap, false, 138);
+	dcp_edr_prepare_v27(dcp, &swap, false, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_GT(test, dcp->edr_hm, (u32)DCP_EDR_UNITY);
 	KUNIT_EXPECT_TRUE(test, dcp->edr_sent);
 	cancel_delayed_work_sync(&dcp->iomfb.edr_tick);
@@ -2503,7 +2629,7 @@ static void v27_panel_edr_poweroff_sdr_no_boost_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->edr_bl_off));
 
 	/* An SDR-only wake present leaves the EDR fields untouched. */
-	dcp_edr_prepare_v27(dcp, &swap, true, 138);
+	dcp_edr_prepare_v27(dcp, &swap, true, 138 * DCP_BL_NIT);
 	KUNIT_EXPECT_FALSE(test, dcp->edr_restart);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[2], 0);
 	KUNIT_EXPECT_EQ(test, swap.bl_flags[4], 0);
@@ -2604,9 +2730,9 @@ static void v27_apply_backlight_test(struct kunit *test)
 
 	/* Active internal policy: missing active transaction drops the present. */
 	dcp->backlight.state.ready = true;
-	dcp->backlight.state.level = 250;
+	dcp->backlight.state.level_q16 = 250 * DCP_BL_NIT;
 	dcp->backlight.state.target = 250;
-	dcp->backlight.state.actual = 200;
+	dcp->backlight.state.actual_q16 = 200 * DCP_BL_NIT;
 	dcp->backlight.state.dirty = true;
 	dcp->iomfb.active = NULL;
 	mutex_lock(&dcp->iomfb.lock);
@@ -2632,10 +2758,10 @@ static void v27_apply_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
 	mutex_unlock(&dcp->iomfb.lock);
 	KUNIT_EXPECT_EQ(test, update, (u8)1);
-	KUNIT_EXPECT_EQ(test, nits, iomfb_nits_binary64_h17p(250));
+	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
 	KUNIT_EXPECT_TRUE(test, tx.backlight_reserved);
 	KUNIT_EXPECT_EQ(test, tx.backlight.nits, 250U);
-	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
 
 	/* After completion, -EALREADY skips wire update while carrying actual nits. */
 	KUNIT_ASSERT_TRUE(test, dcp_backlight_complete(dcp, tx.backlight.sequence, true));
@@ -2647,7 +2773,7 @@ static void v27_apply_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, update, (u8)0);
 	KUNIT_EXPECT_EQ(test, nits, 0ULL);
 	KUNIT_EXPECT_FALSE(test, tx.backlight_reserved);
-	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
 }
 
 static void v27_multi_surface_fb_destroy(struct drm_framebuffer *fb)
@@ -2783,6 +2909,13 @@ static void v27_idle_cache_disable_prc_gating_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m270), 0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(m273), 0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_prc_property(NULL), 0U);
+
+	/* So is the dither's. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272), 31U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m272_h17p), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m270), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(m273), 0U);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_dither_property(NULL), 0U);
 
 	/* Fallback path when no calibration has been uploaded. */
 	KUNIT_EXPECT_TRUE(test, dcp_v27_idle_cache_disable_prc(dcp));
@@ -3177,6 +3310,266 @@ static void v27_cursor_plane_opaque_x_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dcp_cursor_plane(dev, dcp, surfaces, 0));
 }
 
+struct v27_overlay_test {
+	struct drm_device drm;
+	struct apple_dcp *dcp;
+	struct platform_device *pdev;
+	struct drm_plane *primary, *overlay;
+	struct drm_crtc *crtc;
+	struct drm_display_mode *mode;
+	struct drm_gem_dma_object obj;
+	struct drm_framebuffer xr24, xb24, ar24, xr30;
+};
+
+/* No route is under test, so no connector: only the planes and the CRTC. */
+static int v27_overlay_atomic_check(struct drm_device *drm,
+				    struct drm_atomic_commit *state)
+{
+	return drm_atomic_helper_check_planes(drm, state);
+}
+
+static const struct drm_mode_config_funcs v27_overlay_mode_config_funcs = {
+	.atomic_check = v27_overlay_atomic_check,
+};
+
+static const struct drm_crtc_helper_funcs v27_overlay_crtc_helpers = {
+	.atomic_check = dcp_crtc_atomic_check,
+};
+
+static void v27_overlay_fb_destroy(struct drm_framebuffer *fb)
+{
+	drm_framebuffer_cleanup(fb);
+}
+
+static const struct drm_framebuffer_funcs v27_overlay_fb_funcs = {
+	.destroy = v27_overlay_fb_destroy,
+};
+
+static void v27_overlay_fb_put(void *fb)
+{
+	drm_framebuffer_put(fb);
+}
+
+static void v27_overlay_fb_init(struct kunit *test, struct v27_overlay_test *t,
+				struct drm_framebuffer *fb, u32 format)
+{
+	fb->dev = &t->drm;
+	fb->format = drm_format_info(format);
+	fb->width = t->mode->hdisplay;
+	fb->height = t->mode->vdisplay;
+	fb->pitches[0] = t->mode->hdisplay * 4;
+	fb->modifier = DRM_FORMAT_MOD_LINEAR;
+	fb->obj[0] = &t->obj.base;
+	KUNIT_ASSERT_EQ(test, drm_framebuffer_init(&t->drm, fb, &v27_overlay_fb_funcs), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_overlay_fb_put, fb), 0);
+}
+
+static struct v27_overlay_test *v27_overlay_init(struct kunit *test)
+{
+	struct v27_overlay_test *t;
+	struct apple_crtc *crtc;
+	struct drm_device *drm;
+	struct device *dev;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	t = drm_kunit_helper_alloc_drm_device(test, dev, struct v27_overlay_test, drm,
+					      DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t);
+	drm = &t->drm;
+	drm->mode_config.funcs = &v27_overlay_mode_config_funcs;
+
+	t->pdev = kunit_platform_device_alloc(test, "dcp-v27-overlay", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, t->pdev), 0);
+
+	/* As apple_probe_per_dcp() makes them for a pipe that offers XRGB. */
+	t->primary = apple_plane_init(drm, 1, 0, true, true, false, false,
+				      DRM_PLANE_TYPE_PRIMARY, true, true, false, true);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->primary);
+	t->overlay = apple_plane_init(drm, 1, 1, true, true, false, false,
+				      DRM_PLANE_TYPE_OVERLAY, true, true, false, true);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->overlay);
+	crtc = drmm_kzalloc(drm, sizeof(*crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, crtc);
+	crtc->dcp = t->pdev;
+	t->crtc = &crtc->base;
+	KUNIT_ASSERT_EQ(test, drmm_crtc_init_with_planes(drm, t->crtc, t->primary, NULL,
+							 &v27_dirtyfb_crtc_funcs, NULL), 0);
+	drm_crtc_helper_add(t->crtc, &v27_overlay_crtc_helpers);
+	drm_mode_config_reset(drm);
+
+	t->mode = drm_kunit_display_mode_from_cea_vic(test, drm, 16);
+	KUNIT_ASSERT_NOT_NULL(test, t->mode);
+	t->obj.base.dev = drm;
+	t->obj.base.size = t->mode->hdisplay * 4 * t->mode->vdisplay;
+	v27_overlay_fb_init(test, t, &t->xr24, DRM_FORMAT_XRGB8888);
+	v27_overlay_fb_init(test, t, &t->xb24, DRM_FORMAT_XBGR8888);
+	v27_overlay_fb_init(test, t, &t->ar24, DRM_FORMAT_ARGB8888);
+	v27_overlay_fb_init(test, t, &t->xr30, DRM_FORMAT_XRGB2101010);
+	return t;
+}
+
+/* The planes a commit has; the ones it leaves out keep their state. */
+#define V27_PRIMARY	BIT(0)
+#define V27_OVERLAY	BIT(1)
+
+static int v27_overlay_set(struct drm_atomic_commit *state, struct v27_overlay_test *t,
+			   struct drm_plane *plane, struct drm_framebuffer *fb, u32 w, u32 h)
+{
+	struct drm_plane_state *plane_state = drm_atomic_get_plane_state(state, plane);
+	int ret;
+
+	if (IS_ERR(plane_state))
+		return PTR_ERR(plane_state);
+	ret = drm_atomic_set_crtc_for_plane(plane_state, fb ? t->crtc : NULL);
+	if (ret)
+		return ret;
+	drm_atomic_set_fb_for_plane(plane_state, fb);
+	plane_state->crtc_w = fb ? w : 0;
+	plane_state->crtc_h = fb ? h : 0;
+	plane_state->src_w = plane_state->crtc_w << 16;
+	plane_state->src_h = plane_state->crtc_h << 16;
+	return 0;
+}
+
+/*
+ * What a commit of the planes in @planes gets. An accepted one with @keep
+ * becomes the state the next one starts from, with no hardware commit.
+ */
+static int v27_overlay_try(struct v27_overlay_test *t, struct apple_dcp *dcp,
+			   unsigned int planes, struct drm_framebuffer *primary,
+			   struct drm_framebuffer *overlay, bool keep)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *crtc_state;
+	struct drm_atomic_commit *state;
+	int ret;
+
+	platform_set_drvdata(t->pdev, dcp);
+	drm_modeset_acquire_init(&ctx, 0);
+	state = drm_atomic_commit_alloc(&t->drm);
+	if (!state) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	state->acquire_ctx = &ctx;
+retry:
+	crtc_state = drm_atomic_get_crtc_state(state, t->crtc);
+	ret = PTR_ERR_OR_ZERO(crtc_state);
+	if (!ret)
+		ret = drm_atomic_set_mode_for_crtc(crtc_state, t->mode);
+	if (!ret) {
+		crtc_state->active = true;
+		if (planes & V27_PRIMARY)
+			ret = v27_overlay_set(state, t, t->primary, primary,
+					      t->mode->hdisplay, t->mode->vdisplay);
+	}
+	if (!ret && (planes & V27_OVERLAY))
+		ret = v27_overlay_set(state, t, t->overlay, overlay, 640, 360);
+	if (!ret)
+		ret = drm_atomic_check_only(state);
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	if (!ret && keep)
+		ret = drm_atomic_helper_swap_state(state, false);
+	drm_atomic_commit_put(state);
+out:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	return ret;
+}
+
+/*
+ * An overlay is a second surface too, so a firmware 27 pipe that does not send
+ * the opaque-X property refuses it over an XRGB8888 or XBGR8888 primary,
+ * whichever of the two planes a commit changes, and takes it over any other
+ * format (linux#7089).
+ */
+static void v27_overlay_over_xrgb_test(struct kunit *test)
+{
+	const unsigned int both = V27_PRIMARY | V27_OVERLAY;
+	struct v27_overlay_test *t = v27_overlay_init(test);
+	struct apple_dcp *dcp;
+
+	/* A 27.2 panel without the property (T8132, T6030). */
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->dev = &t->pdev->dev;
+	dcp->xrgb_alpha_only = false;
+	dcp->xrgb_x_alpha = false;
+	KUNIT_ASSERT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, NULL, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, NULL, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, &t->ar24, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xb24, &t->ar24, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->ar24, &t->ar24, false), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr30, &t->ar24, false), 0);
+
+	/* An overlay already shown: the primary cannot change to XRGB under it. */
+	KUNIT_ASSERT_EQ(test, v27_overlay_try(t, dcp, both, &t->ar24, &t->ar24, true), 0);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_PRIMARY, &t->xr24, NULL, false),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_PRIMARY, &t->xr30, NULL, false), 0);
+	/* It can in the commit that takes the overlay off. */
+	KUNIT_ASSERT_EQ(test, v27_overlay_try(t, dcp, both, &t->xr24, NULL, true), 0);
+	/* An XRGB primary already shown: no overlay goes over it. */
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
+			-EINVAL);
+
+	/* An external pipe never sends the property (J773g, T8142 and T6050). */
+	dcp->xrgb_x_alpha = true;
+	dcp->panel_identity = NULL;
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
+			-EINVAL);
+
+	/* A panel that sends it on 27.2 (T6050); 27.0 has no id to send. */
+	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
+	dcp->dev = &t->pdev->dev;
+	dcp->xrgb_alpha_only = false;
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
+	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false),
+			-EINVAL);
+
+	/* Other firmware is left as it was. */
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_EQ(test, v27_overlay_try(t, dcp, V27_OVERLAY, NULL, &t->ar24, false), 0);
+}
+
+/*
+ * Firmware 27's default-framebuffer registration call stores a 1-byte boolean
+ * in byte 0 of its 4-byte reply and leaves bytes 1..3 untouched.
+ */
+static void v27_dfb_register_reply_test(struct kunit *test)
+{
+	static const u8 ok_clean[4] = { 0x01, 0x00, 0x00, 0x00 };
+	static const u8 ok_dirty_pad[4] = { 0x01, 0xaa, 0xaa, 0xaa };
+	static const u8 fail_clean[4] = { 0x00, 0x00, 0x00, 0x00 };
+	static const u8 fail_dirty_pad[4] = { 0x00, 0xaa, 0xaa, 0xaa };
+	static const u8 fail_bit1_only[4] = { 0x02, 0x00, 0x00, 0x00 };
+
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(NULL));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_clean));
+	KUNIT_EXPECT_TRUE(test, apple_dcp_dfb_register_ok(ok_dirty_pad));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_clean));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_dirty_pad));
+	KUNIT_EXPECT_FALSE(test, apple_dcp_dfb_register_ok(fail_bit1_only));
+}
+
+static void v27_notification_callbacks_test(struct kunit *test)
+{
+	/* D593: 8-byte HDCP encryption-status notification, 0-byte reply. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(593, 0x8, 0x0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(593, 0x4, 0x0));
+
+	/* D600: 4-byte gated console-mode notification, 0-byte reply. */
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_callback_size_valid(600, 0x4, 0x0));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_callback_size_valid(600, 0x2, 0x0));
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -3207,6 +3600,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
+	KUNIT_CASE(v27_idle_skips_partial_surface_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
 	KUNIT_CASE(v27_vrr_reselect_test),
@@ -3215,6 +3609,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_panel_curve_clear_active_test),
 	KUNIT_CASE(v27_panel_curve_clear_absent_test),
 	KUNIT_CASE(v27_panel_curve_clear_error_once_test),
+	KUNIT_CASE(v27_pq_curves_set_clear_test),
+	KUNIT_CASE(v27_pq_curves_refused_test),
+	KUNIT_CASE(v27_pq_curves_clear_error_test),
+	KUNIT_CASE(v27_pq_curves_unsupported_test),
 	KUNIT_CASE(v27_panel_edr_wind_down_test),
 	KUNIT_CASE(v27_panel_edr_hold_until_backlight_test),
 	KUNIT_CASE(v27_panel_edr_s2idle_zero_before_d598_test),
@@ -3225,6 +3623,9 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_prc_cal_parse_test),
 	KUNIT_CASE(v27_prc_restart_and_dpms_guard_test),
 	KUNIT_CASE(v27_cursor_plane_opaque_x_test),
+	KUNIT_CASE(v27_overlay_over_xrgb_test),
+	KUNIT_CASE(v27_dfb_register_reply_test),
+	KUNIT_CASE(v27_notification_callbacks_test),
 	{}
 };
 
