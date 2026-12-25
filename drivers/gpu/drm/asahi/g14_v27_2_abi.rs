@@ -397,6 +397,17 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0xe28, 3),
 ];
 
+/// [`GLOBALS_PROGRESS`] for the GPU family. G13 firmware counts the compute watchdog words 0x9c8
+/// and 0x9cc in 1 ms ticks: 750 there kills a valid compute command after 0.75 s. Measured with
+/// the same firmware in `drm/aurora` (`populate_v27_2_globals`).
+pub(crate) fn globals_progress(g13: bool) -> [(usize, u32); GLOBALS_PROGRESS.len()] {
+    GLOBALS_PROGRESS.map(|(at, value)| match at {
+        0x9c8 if g13 => (at, 2500),
+        0x9cc if g13 => (at, 3000),
+        _ => (at, value),
+    })
+}
+
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
 
@@ -2655,6 +2666,19 @@ mod tests {
         assert_eq!(soft, 750);
         assert_eq!(kill, 800);
         assert!(soft < kill);
+    }
+
+    #[test]
+    fn compute_watchdogs_allow_long_commands_on_both_families() {
+        // The firmware's tick is 1 ms on G13 and about 4 ms on G14.
+        for (g13, tick_ms) in [(true, 1), (false, 4)] {
+            let words = globals_progress(g13);
+            let ms = |at| words.iter().find(|&&(o, _)| o == at).unwrap().1 * tick_ms;
+            // A 1.5 s command may finish, and the host's 5 s command timeout stays the last resort.
+            assert!(ms(0x9c8) > 1500);
+            assert!(ms(0x9c8) < ms(0x9cc) && ms(0x9cc) < 5000);
+        }
+        assert_eq!(globals_progress(false), GLOBALS_PROGRESS);
     }
 
     #[test]

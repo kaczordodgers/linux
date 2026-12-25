@@ -2025,7 +2025,7 @@ impl RootV27_2 {
             // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
             // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
             // A word without a known place in the family's Globals stays zero.
-            for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+            for (offset, value) in g14_v27_2_abi::globals_progress(g13) {
                 if let Some(offset) = layout.globals_at(offset) {
                     put32(data, offset, value);
                 }
