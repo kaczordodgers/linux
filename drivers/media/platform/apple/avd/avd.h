@@ -482,6 +482,8 @@ bool avd_h264_scaling_is_flat(const struct v4l2_ctrl_h264_pps *pps,
 int avd_hevc_check_sps_geometry(const struct v4l2_ctrl_hevc_sps *sps);
 int avd_hevc_check_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 			 const struct v4l2_ctrl_hevc_pps *pps);
+void avd_hevc_order_refs(struct v4l2_ctrl_hevc_decode_params *decode,
+			 struct v4l2_ctrl_hevc_slice_params *sl, int num_slices);
 int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 			  const struct v4l2_ctrl_hevc_pps *pps,
 			  const struct v4l2_ctrl_hevc_decode_params *decode,
