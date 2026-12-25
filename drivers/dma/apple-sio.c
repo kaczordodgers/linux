@@ -2768,6 +2768,18 @@ static int sio_rtkit_shutdown(struct sio_data *sio)
 	return apple_rtkit_shutdown(sio->rtk);
 }
 
+static __maybe_unused int sio_rtkit_sleep_stop(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_sleep_stop, sio);
+	return apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
+}
+
+static __maybe_unused int sio_rtkit_sleep_return(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_sleep_return, sio);
+	return apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL);
+}
+
 static void sio_rtkit_free(struct apple_rtkit *rtk, bool retain)
 {
 	KUNIT_STATIC_STUB_REDIRECT(sio_rtkit_free, rtk, retain);
@@ -3393,10 +3405,10 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	if (sio_tags_live(sio))
 		return -EBUSY;
 
-	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
+	ret = sio_rtkit_sleep_stop(sio);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
+		if (sio_rtkit_sleep_return(sio)) {
 			dev_err(dev, "firmware did not come back\n");
 			/*
 			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
@@ -3404,7 +3416,8 @@ static __maybe_unused int sio_suspend(struct device *dev)
 			 */
 			WRITE_ONCE(sio->rtk_unavailable, true);
 		}
-		return ret;
+		/* Any other error would end runtime PM for good. */
+		return -EBUSY;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
 	if (sio->commit_registered || sio->commit_stop_registered)

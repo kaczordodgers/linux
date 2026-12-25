@@ -765,6 +765,79 @@ static void sio_system_resume_idle_rearm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
 }
 
+struct sio_late_idle_ctx {
+	int stop_ret;
+	int return_ret;
+};
+
+static int sio_test_sleep_stop(struct sio_data *sio)
+{
+	struct sio_late_idle_ctx *ctx = kunit_get_current_test()->priv;
+
+	return ctx->stop_ret;
+}
+
+static int sio_test_sleep_return(struct sio_data *sio)
+{
+	struct sio_late_idle_ctx *ctx = kunit_get_current_test()->priv;
+
+	return ctx->return_ret;
+}
+
+/*
+ * Firmware that does not idle in time must not end runtime PM for good: the
+ * next user still gets the device, and a later suspend is tried again.
+ */
+static void sio_runtime_suspend_late_idle_test(struct kunit *test)
+{
+	struct sio_late_idle_ctx ctx = { .stop_ret = -ETIME };
+	struct dev_pm_domain *pm_domain;
+	struct sio_data *sio;
+	struct device *dev;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "CONFIG_PM is disabled");
+
+	dev = kunit_device_register(test, "apple-sio-late-idle-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	pm_domain = kunit_kzalloc(test, sizeof(*pm_domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pm_domain);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	sio->rtk = (struct apple_rtkit *)0x1;
+	spin_lock_init(&sio->tags.lock);
+	dev_set_drvdata(dev, sio);
+	pm_domain->ops.runtime_suspend = pm_ptr(sio_suspend);
+	dev->pm_domain = pm_domain;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, sio_rtkit_sleep_stop, sio_test_sleep_stop);
+	kunit_activate_static_stub(test, sio_rtkit_sleep_return, sio_test_sleep_return);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_domain_cleanup, dev),
+			0);
+
+	/* Late, but still running: the next user gets it. */
+	KUNIT_EXPECT_LT(test, pm_runtime_suspend(dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(dev), 0);
+	pm_runtime_put_noidle(dev);
+
+	/* Late and not back: closed to users, but a later suspend may stop it. */
+	ctx.return_ret = -EAGAIN;
+	KUNIT_EXPECT_LT(test, pm_runtime_suspend(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	ctx.stop_ret = 0;
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+}
+
 static int sio_test_coproc_reg_ret;
 
 static int sio_test_coproc_reg_stub(struct device *dev, struct sio_data *sio)
@@ -1042,6 +1115,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_hib_off_pm_noop_test),
 	KUNIT_CASE(sio_restore_off_until_next_boot_test),
 	KUNIT_CASE(sio_system_resume_idle_rearm_test),
+	KUNIT_CASE(sio_runtime_suspend_late_idle_test),
 	KUNIT_CASE(sio_commit_stop_eopnotsupp_test),
 	KUNIT_CASE(sio_shmem_non_array_lifecycle_test),
 	KUNIT_CASE(sio_shmem_v9_arrays_and_hib_off_test),
