@@ -2385,6 +2385,46 @@ impl Runtime {
         }
     }
 
+    /// Leaves an event that needs a reply at the head of the event ring until the device-control
+    /// ring has space.
+    fn wait_control(&self, state: &mut State) -> Result {
+        if FirmwareWait::kick_due(&mut state.waiting_control)? {
+            state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)?;
+        }
+        self.notify.retry();
+        Ok(())
+    }
+
+    /// Fails the client of the one command the firmware stopped and lets its queue go on. The
+    /// command then leaves the queue like one that a recovery stopped. Err(EIO) if the error names
+    /// no tracked command: the caller then fails all work.
+    fn fail_channel(&self, state: &mut State, error: g14_v27_2_abi::ChannelError) -> Result {
+        self.advance(state)?;
+        let retired = state.retired_total;
+        let renders = state.rendering.iter().map(|f| {
+            let published = matches!(f.fragment, FragmentFlight::Published(_));
+            [Some(f.stamps[TILER].raw()), published.then(|| f.stamps[FRAGMENT].raw())]
+        });
+        let compute = |stamp| {
+            let flights = state.inflight.iter().map(|f| (f.stamp.raw(), f.ordinal));
+            g14_v27_2_abi::stopped_compute(flights, retired, stamp).is_some()
+        };
+        let Some((work, render)) = error.stopped(renders, compute) else {
+            dev_err!(self.dev, "GPU firmware error names no tracked command: {:x?}\n", error);
+            return Err(EIO);
+        };
+        let err = if error.error == 1 { ETIMEDOUT } else { EIO };
+        let blamed = self.blame(state, err, work, render)?;
+        dev_err!(self.dev, "GPU firmware stopped a command of {}[{}]: {:x?}\n",
+                 blamed.owner.process(), blamed.owner.pid, error);
+        let (queue, _) = match work {
+            Stopped::Render => state.root.render_queue(error.dm as usize),
+            Stopped::Compute(_) => state.root.queue(),
+        };
+        state.root.reserve_control_reply()?.ok_or(EIO)?.send(error.reply(queue.queue))?;
+        state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)
+    }
+
     fn process_events(&self, state: &mut State) -> Result {
         // A fault and a timeout read in one pass are one report (`RecoveryLedger`).
         let mut reported = false;
@@ -2396,27 +2436,20 @@ impl Runtime {
             match event {
                 FirmwareEvent::Grow(request) if request.halt_count == state.root.halt_count()? => {
                     let Some(reply) = state.root.reserve_control_reply()? else {
-                        // Leave the GrowTVB request at the head of the event ring until
-                        // there is space for its reply.
-                        if FirmwareWait::kick_due(&mut state.waiting_control)? {
-                            state.peer.as_mut().send_message(
-                                EP_DOORBELL, gpu::DEVICE_CONTROL_KICK,
-                            )?;
-                        }
-                        self.notify.retry();
-                        return Ok(());
+                        return self.wait_control(state);
                     };
                     let granted = state.rendering.iter()
                         .find(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
                         .and_then(|flight| flight.packet.render_queue.as_ref())
                         .is_some_and(|queue| queue.grow().unwrap_or(false));
-                    reply.grow(request, granted)?;
+                    reply.send(request.reply(granted))?;
                     state.peer.as_mut().send_message(EP_DOORBELL, gpu::DEVICE_CONTROL_KICK)?;
                 }
-                FirmwareEvent::ChannelError => {
-                    dev_err!(self.dev, "GPU firmware rejected a channel record\n");
-                    state.root.consume_event(cursor)?;
-                    return Err(EIO);
+                FirmwareEvent::ChannelError(error) => {
+                    if state.root.reserve_control_reply()?.is_none() {
+                        return self.wait_control(state);
+                    }
+                    self.fail_channel(state, error)?;
                 }
                 FirmwareEvent::Timeout { slot } => {
                     dev_err!(self.dev, "GPU firmware timed out a command (slot {})\n", slot);
