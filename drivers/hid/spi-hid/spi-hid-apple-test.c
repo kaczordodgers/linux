@@ -26,6 +26,7 @@ struct spihid_test {
 	bool answer_probe;
 	int drop_iface_info;
 	int drop_report_desc;
+	unsigned int corrupt_write;	/* damage the reply to this write */
 	bool in_irq;
 	unsigned int reg_calls;
 	u8 reg_devices[SPIHID_MAX_DEVICES];
@@ -83,6 +84,8 @@ static void spihid_test_send_response(struct spihid_test *ctx, u8 device,
 			   pkt->data + sizeof(*hdr) + len);
 	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
 				       offsetof(struct spihid_transfer_packet, crc16)));
+	if (ctx->writes == ctx->corrupt_write)
+		pkt->crc16 ^= cpu_to_le16(1);
 	ctx->in_irq = true;
 	spihid_process_read(spihid);
 	ctx->in_irq = false;
@@ -1214,6 +1217,48 @@ static void spihid_test_probe_report_desc_timeout(struct kunit *test)
 }
 
 /*
+ * One damaged reply must not cost the machine its keyboard and trackpad: probe
+ * asks again for the device info, an interface's info or a report descriptor.
+ */
+static void spihid_test_probe_lost_reply(struct kunit *test)
+{
+	/* Writes: device info (1), interfaces 0 to 3 (2..5), descriptors (6..8). */
+	static const unsigned int lost[] = { 1, 3, 8 };
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	unsigned int i;
+
+	ctx->answer_probe = true;
+	kunit_activate_static_stub(test, spihid_register_hid_device,
+				   spihid_test_register_hid_stub);
+
+	for (i = 0; i < ARRAY_SIZE(lost); i++) {
+		struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+		void *group;
+		int ret;
+
+		t->boot = true;
+		ctx->writes = 0;
+		ctx->reg_calls = 0;
+		ctx->corrupt_write = lost[i];
+		group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, group);
+
+		ret = spihid_apple_core_probe(spi, &t->ops);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "reply to write %u lost", lost[i]);
+		KUNIT_EXPECT_EQ(test, ctx->reg_calls, 3U);
+		KUNIT_EXPECT_EQ(test, ctx->writes, 9U);
+		if (!ret)
+			spihid_apple_core_remove(spi);
+
+		ctx->spihid = orig;
+		spi_set_drvdata(spi, orig);
+		devres_release_group(&spi->dev, group);
+	}
+}
+
+/*
  * Dropping an oversized fragment must discard any partial reassembly state so
  * a stray continuation fragment cannot stitch onto abandoned data.
  */
@@ -1719,7 +1764,7 @@ static void spihid_test_iface_info_publish_order(struct kunit *test)
 							   SPIHID_DEVICE_ID_TP,
 							   p->payload,
 							   p->payload_len));
-	KUNIT_EXPECT_EQ(test, spihid_iface_max_input_len(iface), 0U);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(iface->max_input_report_len), 0U);
 	KUNIT_EXPECT_EQ(test, iface->max_output_report_len, 0U);
 	KUNIT_EXPECT_EQ(test, iface->country, 0U);
 	KUNIT_EXPECT_EQ(test, iface->name[0], 0);
@@ -1738,11 +1783,12 @@ static void spihid_test_iface_info_publish_order(struct kunit *test)
 
 		complete(&p->start);
 		deadline = ktime_add_ms(ktime_get(), 1000);
-		while (!spihid_iface_max_input_len(iface) &&
+		/* Pairs with smp_store_release() in spihid_process_iface_info(). */
+		while (!smp_load_acquire(&iface->max_input_report_len) &&
 		       ktime_before(ktime_get(), deadline))
 			cond_resched();
 
-		KUNIT_ASSERT_EQ(test, spihid_iface_max_input_len(iface), 1024U);
+		KUNIT_ASSERT_EQ(test, READ_ONCE(iface->max_input_report_len), 1024U);
 		KUNIT_EXPECT_EQ(test, iface->max_output_report_len, 64U);
 		KUNIT_EXPECT_EQ(test, iface->max_control_report_len, 512U);
 		KUNIT_EXPECT_EQ(test, iface->country, 0x21U);
@@ -1833,6 +1879,7 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_probe_iface_info_error),
 	KUNIT_CASE(spihid_test_probe_iface_info_timeout),
 	KUNIT_CASE(spihid_test_probe_report_desc_timeout),
+	KUNIT_CASE(spihid_test_probe_lost_reply),
 	KUNIT_CASE(spihid_test_oversized_clears_partial_report),
 	KUNIT_CASE(spihid_test_new_report_replaces_incomplete),
 	KUNIT_CASE(spihid_test_boot_packet_resets_partial_report),
