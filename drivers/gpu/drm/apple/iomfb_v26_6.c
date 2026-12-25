@@ -30,6 +30,8 @@
  * unless the boot loader kept them) are outside the mode and stay black.
  */
 
+#include <kunit/static_stub.h>
+
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/debugfs.h>
@@ -246,6 +248,7 @@ static int dcp_v26_call(struct apple_dcp_v26 *v26, u32 tag, const void *in, u32 
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v26_call, v26, tag, in, in_size, out, out_size, completion);
 	if (v26->failed)
 		return -EIO;
 	dev_dbg(v26->dev, "call %#x in %u out %u\n", tag, in_size, out_size);
@@ -1118,7 +1121,13 @@ static void dcp_v26_brightness_done(struct apple_dcp_v26 *v26, u64 token)
  * Swap start, then the swap; returns once the firmware completed that swap,
  * with @completed set to when its completion came in.
  */
-/* Matched UUID ABI: location 9, packed 80-byte request, signed Q32. */
+/*
+ * Matched UUID ABI: location 9, packed 80-byte request, signed Q32.
+ *
+ * Fails only when a call is lost. A matrix the firmware refuses leaves the
+ * previous one in place, and a refused readback leaves the one just set:
+ * neither ends the session, and the frame goes on.
+ */
 static int dcp_v26_ctm_locked(struct apple_dcp_v26 *v26,
 			  const struct drm_crtc_state *state)
 {
@@ -1139,10 +1148,16 @@ static int dcp_v26_ctm_locked(struct apple_dcp_v26 *v26,
 	v26->ctm_calls++;
 	v26->ctm_status = le32_to_cpu(status);
 	v26->ctm_valid = false;
-	if (ret || v26->ctm_status) {
-		dev_err(v26->dev, "CTM setter transport=%d status=%#x\n",
-			ret, v26->ctm_status);
-		return ret ? ret : -EIO;
+	if (ret) {
+		dev_err(v26->dev, "CTM setter transport=%d\n", ret);
+		return ret;
+	}
+	if (v26->ctm_status) {
+		dev_warn_ratelimited(v26->dev, "colour matrix not applied (status %#x)\n",
+				     v26->ctm_status);
+		/* Not sent again with every frame, only with the next change. */
+		v26->ctm_valid = true;
+		return 0;
 	}
 	/* Independent firmware getter, before the swap and on the same lock. */
 	memset(request + 4, 0, 76);
@@ -1154,8 +1169,8 @@ static int dcp_v26_ctm_locked(struct apple_dcp_v26 *v26,
 	dev_info(v26->dev, "CTM call %llu setter=%#x getter_transport=%d getter=%#x diagonal=%#llx,%#llx,%#llx\n",
 		 v26->ctm_calls, v26->ctm_status, ret, v26->ctm_get_status,
 		 v26->ctm_readback[0], v26->ctm_readback[4], v26->ctm_readback[8]);
-	if (ret || v26->ctm_get_status)
-		return ret ? ret : -EIO;
+	if (ret)
+		return ret;
 	v26->ctm_valid = true;
 	return 0;
 }
@@ -2122,3 +2137,7 @@ fail:
 		ret);
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include "iomfb_v26_6_ctm_test.c"
+#endif
