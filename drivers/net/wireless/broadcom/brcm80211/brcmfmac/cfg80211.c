@@ -7260,6 +7260,42 @@ brcmf_parse_configure_security(struct brcmf_if *ifp,
 	return err;
 }
 
+static void brcmf_clear_ap_auth(struct brcmf_if *ifp)
+{
+	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
+	struct cfg80211_crypto_settings crypto = {};
+
+	if (profile->use_fwauth & BIT(BRCMF_PROFILE_FWAUTH_PSK))
+		brcmf_set_pmk(ifp, NULL, 0);
+	if (profile->use_fwauth & BIT(BRCMF_PROFILE_FWAUTH_SAE))
+		brcmf_fwvid_set_sae_password(ifp, &crypto);
+	profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
+}
+
+/* Take the radio out of AP mode and leave it up, for the station to use. */
+static s32 brcmf_leave_ap_mode(struct brcmf_if *ifp, bool restore_11d)
+{
+	struct brcmf_pub *drvr = ifp->drvr;
+	s32 err;
+
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+	if (err < 0)
+		bphy_err(drvr, "BRCMF_C_DOWN error %d\n", err);
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 0);
+	if (err < 0)
+		bphy_err(drvr, "setting AP mode failed %d\n", err);
+	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MBSS))
+		brcmf_fil_iovar_int_set(ifp, "mbss", 0);
+	if (restore_11d)
+		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_REGULATORY,
+				      ifp->vif->is_11d);
+	/* Bring device back up so it can be used again */
+	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+	if (err < 0)
+		bphy_err(drvr, "BRCMF_C_UP error %d\n", err);
+	return err;
+}
+
 static s32
 brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 			struct cfg80211_ap_settings *settings)
@@ -7279,8 +7315,10 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 	struct brcmf_fil_bss_enable_le bss_enable;
 	u16 chanspec = chandef_to_chanspec(&cfg->d11inf, &settings->chandef);
 	bool mbss;
+	bool radio_down = false;
+	bool ssid_set = false;
 	int is_11d;
-	bool supports_11d;
+	bool supports_11d = false;
 	bool closednet;
 
 	brcmf_dbg(TRACE, "ctrlchn=%d, center=%d, bw=%d, beacon_interval=%d, dtim_period=%d,\n",
@@ -7387,6 +7425,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 					 err);
 				goto exit;
 			}
+			radio_down = true;
 			brcmf_fil_iovar_int_set(ifp, "apsta", 0);
 		}
 
@@ -7469,6 +7508,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 			bphy_err(drvr, "SET SSID error (%d)\n", err);
 			goto exit;
 		}
+		ssid_set = true;
 
 		closednet =
 			(settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE);
@@ -7522,6 +7562,21 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 
 exit:
 	if ((err) && (!mbss)) {
+		/* cfg80211 does not call stop_ap for an AP that never started.
+		 * Go back only when the radio was taken down above: before
+		 * that, another interface may still have its connection. Do not
+		 * ask a firmware that no longer answers (-EIO).
+		 */
+		if (radio_down && err != -EIO) {
+			brcmf_clear_ap_auth(ifp);
+			if (ssid_set) {
+				memset(&join_params, 0, sizeof(join_params));
+				brcmf_fil_cmd_data_set(ifp, BRCMF_C_SET_SSID,
+						       &join_params,
+						       sizeof(join_params));
+			}
+			brcmf_leave_ap_mode(ifp, supports_11d);
+		}
 		brcmf_set_mpc(ifp, 1);
 		brcmf_configure_arp_nd_offload(ifp, true);
 	}
@@ -7534,7 +7589,6 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
 	struct brcmf_if *ifp = netdev_priv(ndev);
 	struct brcmf_pub *drvr = cfg->pub;
-	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	s32 err;
 	struct brcmf_fil_bss_enable_le bss_enable;
 	struct brcmf_join_params join_params;
@@ -7546,15 +7600,7 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 		/* first to make sure they get processed by fw. */
 		msleep(400);
 
-		if (profile->use_fwauth != BIT(BRCMF_PROFILE_FWAUTH_NONE)) {
-			struct cfg80211_crypto_settings crypto = {};
-
-			if (profile->use_fwauth & BIT(BRCMF_PROFILE_FWAUTH_PSK))
-				brcmf_set_pmk(ifp, NULL, 0);
-			if (profile->use_fwauth & BIT(BRCMF_PROFILE_FWAUTH_SAE))
-				brcmf_fwvid_set_sae_password(ifp, &crypto);
-			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
-		}
+		brcmf_clear_ap_auth(ifp);
 
 		if (ifp->vif->mbss) {
 			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
@@ -7570,20 +7616,7 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
 					     &join_params, sizeof(join_params));
 		if (err < 0)
 			bphy_err(drvr, "SET SSID error (%d)\n", err);
-		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
-		if (err < 0)
-			bphy_err(drvr, "BRCMF_C_DOWN error %d\n", err);
-		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 0);
-		if (err < 0)
-			bphy_err(drvr, "setting AP mode failed %d\n", err);
-		if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MBSS))
-			brcmf_fil_iovar_int_set(ifp, "mbss", 0);
-		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_REGULATORY,
-				      ifp->vif->is_11d);
-		/* Bring device back up so it can be used again */
-		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
-		if (err < 0)
-			bphy_err(drvr, "BRCMF_C_UP error %d\n", err);
+		err = brcmf_leave_ap_mode(ifp, true);
 
 		brcmf_vif_clear_mgmt_ies(ifp->vif);
 	} else {
@@ -12491,5 +12524,211 @@ static struct kunit_suite brcmf_ps_nap_suite = {
 	.test_cases = brcmf_ps_nap_cases,
 };
 
-kunit_test_suite(brcmf_ps_nap_suite);
+/* What the firmware was last told, and the one request that it refuses. */
+struct brcmf_ap_start_test_ctx {
+	struct brcmf_cfg80211_info cfg;
+	struct brcmf_bus bus_if;
+	struct brcmf_proto proto;
+	struct brcmf_cfg80211_vif vif;
+	const char *refuse_iovar;
+	uint refuse_cmd;
+	u32 up;
+	u32 ap;
+	u32 mbss;
+	u32 regulatory;
+	u32 downs;
+	u32 ssid_len;
+	u16 pmk_len;
+	bool no_answer;
+	bool refused;
+};
+
+static int brcmf_ap_start_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+					  uint cmd, void *buf, uint len,
+					  int *fwerr)
+{
+	struct brcmf_ap_start_test_ctx *ctx = drvr->proto->pd;
+
+	*fwerr = 0;
+	if (cmd == BRCMF_C_GET_REGULATORY)
+		*(__le32 *)buf = cpu_to_le32(ctx->regulatory);
+	return 0;
+}
+
+static int brcmf_ap_start_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+					uint cmd, void *buf, uint len,
+					int *fwerr)
+{
+	struct brcmf_ap_start_test_ctx *ctx = drvr->proto->pd;
+	const char *name = buf;
+	u32 val = 0;
+
+	*fwerr = 0;
+	if (!ctx->refused &&
+	    (cmd == ctx->refuse_cmd ||
+	     (cmd == BRCMF_C_SET_VAR && ctx->refuse_iovar &&
+	      !strcmp(name, ctx->refuse_iovar)))) {
+		ctx->refused = true;
+		if (ctx->no_answer)
+			return -EIO;
+		*fwerr = -1;
+		return 0;
+	}
+
+	if (cmd == BRCMF_C_SET_VAR) {
+		size_t nlen = strlen(name) + 1;
+
+		if (len >= nlen + sizeof(__le32))
+			val = get_unaligned_le32(name + nlen);
+		if (!strcmp(name, "mbss"))
+			ctx->mbss = val;
+		return 0;
+	}
+
+	if (len >= sizeof(__le32))
+		val = get_unaligned_le32(buf);
+	switch (cmd) {
+	case BRCMF_C_UP:
+		ctx->up = 1;
+		break;
+	case BRCMF_C_DOWN:
+		ctx->up = 0;
+		ctx->downs++;
+		break;
+	case BRCMF_C_SET_SSID:
+		ctx->ssid_len = val;
+		break;
+	case BRCMF_C_SET_AP:
+		ctx->ap = val;
+		break;
+	case BRCMF_C_SET_REGULATORY:
+		ctx->regulatory = val;
+		break;
+	case BRCMF_C_SET_WSEC_PMK:
+		ctx->pmk_len = get_unaligned_le16(buf);
+		break;
+	}
+	return 0;
+}
+
+static const struct brcmf_ap_start_param {
+	const char *desc;
+	const char *iovar;
+	uint cmd;
+	int ifidx;
+	bool no_answer;
+	u32 downs;
+} brcmf_ap_start_params[] = {
+	/* The radio was taken down: it has to come back as a station's. */
+	{ .desc = "chanspec", .iovar = "chanspec", .downs = 2 },
+	{ .desc = "ssid", .cmd = BRCMF_C_SET_SSID, .downs = 2 },
+	{ .desc = "closednet", .iovar = "closednet", .downs = 2 },
+	/* It was not: leave it up, another interface may be using it. */
+	{ .desc = "set-ap", .cmd = BRCMF_C_SET_AP },
+	{ .desc = "bss", .iovar = "bss" },
+	{ .desc = "beacon-interval", .cmd = BRCMF_C_SET_BCNPRD },
+	{ .desc = "down", .cmd = BRCMF_C_DOWN },
+	{ .desc = "second-interface", .iovar = "chanspec", .ifidx = 1 },
+	/* The firmware is gone: no more waiting for it. */
+	{ .desc = "no-answer", .iovar = "chanspec", .no_answer = true, .downs = 1 },
+};
+
+KUNIT_ARRAY_PARAM_DESC(brcmf_ap_start, brcmf_ap_start_params, desc);
+
+/* A hotspot that does not start gives back the radio that it took. */
+static void brcmf_ap_start_failure_restores_radio_test(struct kunit *test)
+{
+	const struct brcmf_ap_start_param *param = test->param_value;
+	static const u8 psk[WLAN_PMK_LEN] = { 1, 2, 3 };
+	static const u8 beacon[DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN];
+	struct ieee80211_channel chan = {
+		.band = NL80211_BAND_2GHZ,
+		.center_freq = 2437,
+		.hw_value = 6,
+	};
+	struct cfg80211_ap_settings *settings;
+	struct brcmf_ap_start_test_ctx *ctx;
+	struct net_device *ndev;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct wiphy *wiphy;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	settings = kunit_kzalloc(test, sizeof(*settings), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, settings);
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	ndev = kunit_kzalloc(test, sizeof(*ndev) + sizeof(*ifp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+
+	wiphy->dev.init_name = "brcmf-ap-kunit";
+	drvr = wiphy_priv(wiphy);
+	drvr->wiphy = wiphy;
+	drvr->config = &ctx->cfg;
+	drvr->bus_if = &ctx->bus_if;
+	drvr->proto = &ctx->proto;
+	drvr->feat_flags = BIT(BRCMF_FEAT_MBSS) | BIT(BRCMF_FEAT_RSDB);
+	mutex_init(&drvr->proto_block);
+	ctx->bus_if.state = BRCMF_BUS_UP;
+	ctx->proto.query_dcmd = brcmf_ap_start_test_query_dcmd;
+	ctx->proto.set_dcmd = brcmf_ap_start_test_set_dcmd;
+	ctx->proto.pd = ctx;
+	ctx->cfg.pub = drvr;
+	ctx->cfg.wiphy = wiphy;
+	ctx->cfg.d11inf.io_type = BRCMU_D11AC_IOTYPE;
+	brcmu_d11_attach(&ctx->cfg.d11inf);
+	INIT_LIST_HEAD(&ctx->cfg.vif_list);
+
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->ndev = ndev;
+	ifp->vif = &ctx->vif;
+	ifp->ifidx = param->ifidx;
+	ctx->vif.ifp = ifp;
+	ctx->vif.wdev.iftype = NL80211_IFTYPE_AP;
+	set_bit(BRCMF_VIF_STATUS_READY, &ctx->vif.sme_state);
+	list_add_tail(&ctx->vif.list, &ctx->cfg.vif_list);
+
+	cfg80211_chandef_create(&settings->chandef, &chan, NL80211_CHAN_HT20);
+	settings->beacon_interval = 100;
+	settings->beacon.head = beacon;
+	settings->beacon.head_len = sizeof(beacon);
+	settings->crypto.psk = psk;
+	settings->ssid = "hotspot";
+	settings->ssid_len = 7;
+
+	ctx->up = 1;
+	ctx->regulatory = 1;
+	ctx->refuse_iovar = param->iovar;
+	ctx->refuse_cmd = param->cmd;
+	ctx->no_answer = param->no_answer;
+
+	KUNIT_EXPECT_NE(test, brcmf_cfg80211_start_ap(wiphy, ndev, settings), 0);
+
+	KUNIT_EXPECT_TRUE(test, ctx->refused);
+	KUNIT_EXPECT_EQ(test, ctx->downs, param->downs);
+	if (param->downs != 1)
+		KUNIT_EXPECT_EQ(test, ctx->up, 1U);
+	if (param->downs == 2) {
+		KUNIT_EXPECT_EQ(test, ctx->ap, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->mbss, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->regulatory, 1U);
+		KUNIT_EXPECT_EQ(test, ctx->pmk_len, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->ssid_len, 0U);
+	}
+}
+
+static struct kunit_case brcmf_ap_start_cases[] = {
+	KUNIT_CASE_PARAM(brcmf_ap_start_failure_restores_radio_test,
+			 brcmf_ap_start_gen_params),
+	{}
+};
+
+static struct kunit_suite brcmf_ap_start_suite = {
+	.name = "brcmfmac-ap-start",
+	.test_cases = brcmf_ap_start_cases,
+};
+
+kunit_test_suites(&brcmf_ps_nap_suite, &brcmf_ap_start_suite);
 #endif
