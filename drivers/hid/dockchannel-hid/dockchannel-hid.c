@@ -2306,6 +2306,8 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 	struct apple_rtkit *rtk;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dchid_scm_start, pdev, dchid);
+
 	init_completion(&dchid->scm_enabled);
 
 	dchid->asc_base = devm_platform_ioremap_resource_byname(pdev, "asc");
@@ -2686,6 +2688,11 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 			dchid_teardown(dchid);
 			return ret;
 		}
+
+		/* As on the FIFO path below: dchid_wake_report() picks what wakes. */
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			dev_warn(dev, "Failed to set up wakeup: %d\n", ret);
 		return 0;
 	}
 

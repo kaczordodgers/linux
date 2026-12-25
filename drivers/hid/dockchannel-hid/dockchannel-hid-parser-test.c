@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by dockchannel-hid.c to exercise the MTP receive handlers. */
 #include <kunit/device.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 static int dchid_parser_test_init(struct kunit *test)
@@ -660,6 +661,45 @@ static void dchid_report_ts_wake_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
 }
 
+static int dchid_stub_scm_start(struct platform_device *pdev, struct dockchannel_hid *dchid)
+{
+	return 0;
+}
+
+static void dchid_scm_probe_wakeup_test(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8152-mtp-hid";
+	struct platform_device *pdev;
+	struct device_node *node;
+	struct property *prop;
+	int ret;
+
+	node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+	prop = kunit_kzalloc(test, sizeof(*prop), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	KUNIT_ASSERT_NOT_NULL(test, prop);
+	prop->name = "compatible";
+	prop->value = (void *)compatible;
+	prop->length = sizeof(compatible);
+	node->full_name = "input";
+	node->properties = prop;
+	of_node_init(node);
+
+	pdev = kunit_platform_device_alloc(test, "dchid-scm", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	/* The T8152 path has no DockChannel, and must still wake the system. */
+	kunit_activate_static_stub(test, dchid_scm_start, dchid_stub_scm_start);
+	pdev->dev.of_node = node;
+	ret = dockchannel_hid_probe(pdev);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, device_may_wakeup(&pdev->dev));
+	if (!ret)
+		dockchannel_hid_remove(pdev);
+	pdev->dev.of_node = NULL;
+}
+
 static void dchid_report_ts_short_packet_test(struct kunit *test)
 {
 	struct dchid_iface *iface = test->priv;
@@ -856,6 +896,7 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
 	KUNIT_CASE(dchid_stm_id_error_test),
 	KUNIT_CASE(dchid_report_ts_wake_test),
+	KUNIT_CASE(dchid_scm_probe_wakeup_test),
 	KUNIT_CASE(dchid_report_ts_short_packet_test),
 	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	KUNIT_CASE(dchid_handle_packet_restore_resync_test),
