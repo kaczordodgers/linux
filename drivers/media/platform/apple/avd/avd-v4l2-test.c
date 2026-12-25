@@ -4,6 +4,7 @@
  * video decoder.
  */
 
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/completion.h>
 #include <linux/fs.h>
@@ -11,6 +12,7 @@
 #include <media/v4l2-mem2mem.h>
 
 #include "avd.h"
+#include "avd-inst.h"
 
 static const struct avd_coded_fmt_ops avd_test_ops = {};
 
@@ -261,11 +263,150 @@ static void avd_ctrl_copy_locked_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+static void *avd_test_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops avd_test_mem_ops = {
+	.cookie = avd_test_cookie,
+};
+
+/* What both ways to prepare a picture say about the current controls. */
+static void avd_test_expect_setup(struct kunit *test, struct avd_ctx *ctx,
+				  struct avd_frame *f, int ret, const char *name)
+{
+	struct avd_run run;
+
+	avd_run_preamble(ctx, &run);
+	KUNIT_EXPECT_EQ_MSG(test, run.setup_err, ret, "%s", name);
+	avd_frame_run_init(ctx, f, &run);
+	KUNIT_EXPECT_EQ_MSG(test, run.setup_err, ret, "%s frame_ops", name);
+	avd_ref_withdraw_all(ctx);
+}
+
+/* After a refused picture, only a picture that needs no older one is let in. */
+static void avd_need_key_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u32 fourcc;
+		u32 id;
+	} codecs[] = {
+		{ "H.264", V4L2_PIX_FMT_H264_SLICE,
+		  V4L2_CID_STATELESS_H264_DECODE_PARAMS },
+		{ "HEVC", V4L2_PIX_FMT_HEVC_SLICE,
+		  V4L2_CID_STATELESS_HEVC_DECODE_PARAMS },
+		{ "VP9", V4L2_PIX_FMT_VP9_FRAME, V4L2_CID_STATELESS_VP9_FRAME },
+		{ "AV1", V4L2_PIX_FMT_AV1_FRAME, V4L2_CID_STATELESS_AV1_FRAME },
+	};
+	struct v4l2_ctrl_hevc_decode_params *hevc;
+	struct avd_coded_fmt_desc desc = {};
+	dma_addr_t dma = 0x220000000ULL;
+	struct avd_decoded_buffer *dst;
+	struct v4l2_m2m_buffer *src;
+	struct v4l2_m2m_ctx *m2m;
+	struct avd_frame *f;
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	avd->dev = kunit_device_register(test, "avd-need-key");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+
+	ctx->dev = avd;
+	ctx->fh.m2m_ctx = m2m;
+	ctx->coded_fmt_desc = &desc;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 64;
+	ctx->decoded_fmt.fmt.pix_mp.height = 64;
+	ctx->fifo_size = avd_fifo_size(64, 64);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_test_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_test_mem_ops;
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &dma;
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dma;
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+	f->src = &src->vb;
+	f->dst = &dst->base.vb;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(codecs); i++) {
+		const struct v4l2_ctrl_config cfg = { .id = codecs[i].id };
+		struct v4l2_ctrl *ctrl;
+
+		desc.fourcc = codecs[i].fourcc;
+		v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 1);
+		ctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &cfg, NULL);
+		KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+		KUNIT_ASSERT_NOT_NULL(test, ctrl);
+		memset(ctrl->p_cur.p, 0, ctrl->elem_size);
+		if (desc.fourcc == V4L2_PIX_FMT_AV1_FRAME)
+			ctrl->p_cur.p_av1_frame->frame_type = V4L2_AV1_INTER_FRAME;
+
+		ctx->need_key = false;
+		avd_test_expect_setup(test, ctx, f, 0, codecs[i].name);
+		ctx->need_key = true;
+		avd_test_expect_setup(test, ctx, f, -EINVAL, codecs[i].name);
+
+		switch (desc.fourcc) {
+		case V4L2_PIX_FMT_H264_SLICE:
+			ctrl->p_cur.p_h264_decode_params->flags =
+				V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC;
+			break;
+		case V4L2_PIX_FMT_HEVC_SLICE:
+			/* The leading pictures of a CRA may need older ones. */
+			hevc = ctrl->p_cur.p;
+			hevc->flags = V4L2_HEVC_DECODE_PARAM_FLAG_IRAP_PIC;
+			avd_test_expect_setup(test, ctx, f, -EINVAL, "CRA");
+			hevc->flags |= V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC;
+			break;
+		case V4L2_PIX_FMT_VP9_FRAME:
+			ctrl->p_cur.p_vp9_frame->flags =
+				V4L2_VP9_FRAME_FLAG_KEY_FRAME;
+			break;
+		case V4L2_PIX_FMT_AV1_FRAME:
+			/* A hidden key frame may leave older references. */
+			ctrl->p_cur.p_av1_frame->frame_type = V4L2_AV1_KEY_FRAME;
+			avd_test_expect_setup(test, ctx, f, -EINVAL, "hidden key");
+			ctrl->p_cur.p_av1_frame->flags =
+				V4L2_AV1_FRAME_FLAG_SHOW_FRAME;
+			break;
+		}
+		avd_test_expect_setup(test, ctx, f, 0, codecs[i].name);
+		v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	}
+}
+
 static struct kunit_case avd_v4l2_test_cases[] = {
 	KUNIT_CASE(avd_try_capture_fmt_test),
 	KUNIT_CASE(avd_s_capture_fmt_test),
 	KUNIT_CASE(avd_ctrl_copy_test),
 	KUNIT_CASE(avd_ctrl_copy_locked_test),
+	KUNIT_CASE(avd_need_key_test),
 	{}
 };
 

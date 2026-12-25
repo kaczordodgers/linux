@@ -6,6 +6,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/kthread.h>
+#include <linux/pm_runtime.h>
 #include <linux/unaligned.h>
 
 #include "avd.h"
@@ -1013,6 +1014,169 @@ static void avd_qfw_vp_done_flag_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold, AVD_VP_OVERLAP_HOLD);
 }
 
+struct avd_test_stream {
+	struct avd_ctx ctx;
+	struct v4l2_m2m_ctx m2m;
+	struct avd_decoded_buffer dst;
+	struct v4l2_m2m_buffer src;
+	int run_ret;
+	bool key;
+	u32 tag;
+	unsigned int submits;
+};
+
+static int avd_test_stream_run(struct avd_ctx *ctx)
+{
+	struct avd_test_stream *s = container_of(ctx, struct avd_test_stream, ctx);
+
+	/* As the codecs do through avd_run_preamble(). */
+	if (ctx->need_key && !s->key)
+		return -EINVAL;
+	return s->run_ret;
+}
+
+static int avd_test_stream_submit(struct avd_dev *avd, struct avd_frame *f)
+{
+	struct avd_test_stream *s = container_of(f->ctx, struct avd_test_stream, ctx);
+
+	s->tag = f->tag;
+	s->submits++;
+	return 0;
+}
+
+static void avd_test_vb2_queue_init(struct v4l2_m2m_queue_ctx *q_ctx, u32 type)
+{
+	INIT_LIST_HEAD(&q_ctx->rdy_queue);
+	spin_lock_init(&q_ctx->rdy_spinlock);
+	q_ctx->q.type = type;
+	q_ctx->q.streaming = 1;
+	INIT_LIST_HEAD(&q_ctx->q.done_list);
+	spin_lock_init(&q_ctx->q.done_lock);
+	init_waitqueue_head(&q_ctx->q.done_wq);
+}
+
+static void avd_test_stream_init(struct avd_test_stream *s, struct avd_dev *avd)
+{
+	static const struct avd_coded_fmt_ops ops = {
+		.run = avd_test_stream_run,
+	};
+	static const struct avd_coded_fmt_desc desc = {
+		.fourcc = V4L2_PIX_FMT_HEVC_SLICE,
+		.ops = &ops,
+	};
+
+	avd_test_vb2_queue_init(&s->m2m.out_q_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	avd_test_vb2_queue_init(&s->m2m.cap_q_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	init_waitqueue_head(&s->m2m.finished);
+	INIT_LIST_HEAD(&s->m2m.queue);
+	s->m2m.m2m_dev = avd->m2m_dev;
+	s->m2m.priv = &s->ctx;
+	s->ctx.dev = avd;
+	s->ctx.fh.m2m_ctx = &s->m2m;
+	s->ctx.coded_fmt_desc = &desc;
+	spin_lock_init(&s->ctx.ref_lock);
+	init_waitqueue_head(&s->ctx.ref_wait);
+	INIT_LIST_HEAD(&s->ctx.refs);
+	avd_queue_add_ctx(&s->ctx);
+}
+
+/* Queue one picture and let the driver prepare it with the result @run_ret. */
+static void avd_test_stream_queue(struct avd_test_stream *s, int run_ret)
+{
+	memset(&s->src, 0, sizeof(s->src));
+	memset(&s->dst, 0, sizeof(s->dst));
+	s->src.vb.vb2_buf.vb2_queue = &s->m2m.out_q_ctx.q;
+	s->src.vb.vb2_buf.state = VB2_BUF_STATE_ACTIVE;
+	s->dst.base.vb.vb2_buf.vb2_queue = &s->m2m.cap_q_ctx.q;
+	s->dst.base.vb.vb2_buf.state = VB2_BUF_STATE_ACTIVE;
+	INIT_LIST_HEAD(&s->m2m.out_q_ctx.q.done_list);
+	INIT_LIST_HEAD(&s->m2m.cap_q_ctx.q.done_list);
+	s->run_ret = run_ret;
+	v4l2_m2m_buf_queue(&s->m2m, &s->src.vb);
+	v4l2_m2m_buf_queue(&s->m2m, &s->dst.base.vb);
+	v4l2_m2m_try_schedule(&s->m2m);
+	flush_work(&s->ctx.submit_work);
+	flush_delayed_work(&s->ctx.dev->queue_work);
+}
+
+static enum vb2_buffer_state avd_test_stream_result(struct avd_test_stream *s)
+{
+	return s->dst.base.vb.vb2_buf.state;
+}
+
+/*
+ * A picture that the codec refuses never reaches the decoder. It is returned
+ * with an error, and so are the next ones up to a key picture. Any other
+ * failure stops the stream.
+ */
+static void avd_refused_picture_waits_for_key(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test",
+		.submit = avd_test_stream_submit,
+	};
+	static const struct v4l2_m2m_ops m2m_ops = {
+		.device_run = avd_queue_run,
+		.job_ready = avd_queue_ready,
+	};
+	struct avd_test_stream *s;
+	struct avd_dev *avd;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	avd->dev = kunit_device_register(test, "avd-refused-picture");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd->m2m_dev = v4l2_m2m_init(&m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->m2m_dev);
+	pm_runtime_enable(avd->dev);
+	avd_test_stream_init(s, avd);
+
+	avd_test_stream_queue(s, -EINVAL);
+	KUNIT_EXPECT_EQ(test, avd_test_stream_result(s), VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, s->submits, 0U);
+
+	/* May predict from the refused picture: must not reach the decoder. */
+	avd_test_stream_queue(s, 0);
+	KUNIT_EXPECT_EQ(test, avd_test_stream_result(s), VB2_BUF_STATE_ERROR);
+	KUNIT_EXPECT_EQ(test, s->submits, 0U);
+
+	s->key = true;
+	avd_test_stream_queue(s, 0);
+	KUNIT_EXPECT_EQ(test, s->submits, 1U);
+	avd_frame_complete(avd, s->tag, 0);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, avd_test_stream_result(s), VB2_BUF_STATE_DONE);
+
+	s->key = false;
+	s->submits = 0;
+	avd_test_stream_queue(s, 0);
+	KUNIT_EXPECT_EQ(test, s->submits, 1U);
+	avd_frame_complete(avd, s->tag, -EINVAL);
+	flush_delayed_work(&avd->queue_work);
+	KUNIT_EXPECT_EQ(test, avd_test_stream_result(s), VB2_BUF_STATE_ERROR);
+
+	/* Failed in the decoder: not even a key picture gets there. */
+	s->key = true;
+	avd_test_stream_queue(s, 0);
+	KUNIT_EXPECT_EQ(test, s->submits, 1U);
+	KUNIT_EXPECT_EQ(test, avd_test_stream_result(s), VB2_BUF_STATE_ERROR);
+
+	/* Not the picture's fault, and the codec may have kept half of it. */
+	s->ctx.hw_errors = 0;
+	s->ctx.broken = false;
+	avd_test_stream_queue(s, -ENOMEM);
+	KUNIT_EXPECT_TRUE(test, s->ctx.broken);
+
+	avd_queue_del_ctx(&s->ctx);
+	avd_queue_cleanup(avd);
+	v4l2_m2m_release(avd->m2m_dev);
+	pm_runtime_disable(avd->dev);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1032,6 +1196,7 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),
+	KUNIT_CASE(avd_refused_picture_waits_for_key),
 	{}
 };
 

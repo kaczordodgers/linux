@@ -38,6 +38,8 @@ struct avd_frame {
 	enum avd_frame_state state;
 	enum avd_frame_dep dep;
 	int status;			/* 0 or -EIO/-ETIMEDOUT from the backend */
+	/* The codec refused the picture (-EINVAL), so the decoder never got it. */
+	bool refused;
 
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */

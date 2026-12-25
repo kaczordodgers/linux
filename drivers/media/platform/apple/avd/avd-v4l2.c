@@ -1196,6 +1196,7 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* A new stream gets a fresh hardware error budget. */
 	ctx->hw_errors = 0;
 	ctx->broken = false;
+	ctx->need_key = false;
 
 	desc = ctx->coded_fmt_desc;
 	if (WARN_ON(!desc)) {
@@ -1337,6 +1338,52 @@ int avd_check_ix_grid(struct avd_ctx *ctx, u32 width, u32 height)
 	return 0;
 }
 
+/*
+ * True if the stream had a refused picture and the one being prepared does not
+ * start afresh. The pictures up to there may predict from the refused one,
+ * which holds nothing the hardware should read. No picture from an IDR picture
+ * or a shown key frame on needs an older one.
+ */
+static bool avd_need_key(struct avd_ctx *ctx)
+{
+	const struct v4l2_ctrl_hevc_decode_params *hevc;
+	const struct v4l2_ctrl_av1_frame *av1;
+	struct v4l2_ctrl *ctrl;
+
+	if (!ctx->need_key)
+		return false;
+
+	switch (ctx->coded_fmt_desc->fourcc) {
+	case V4L2_PIX_FMT_H264_SLICE:
+		ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				      V4L2_CID_STATELESS_H264_DECODE_PARAMS);
+		return !ctrl || !(ctrl->p_cur.p_h264_decode_params->flags &
+				  V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC);
+	case V4L2_PIX_FMT_HEVC_SLICE:
+		ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				      V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
+		if (!ctrl)
+			return true;
+		hevc = ctrl->p_cur.p;
+		return !(hevc->flags & V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC);
+	case V4L2_PIX_FMT_VP9_FRAME:
+		ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				      V4L2_CID_STATELESS_VP9_FRAME);
+		return !ctrl || !(ctrl->p_cur.p_vp9_frame->flags &
+				  V4L2_VP9_FRAME_FLAG_KEY_FRAME);
+	case V4L2_PIX_FMT_AV1_FRAME:
+		ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+				      V4L2_CID_STATELESS_AV1_FRAME);
+		if (!ctrl)
+			return true;
+		av1 = ctrl->p_cur.p_av1_frame;
+		return av1->frame_type != V4L2_AV1_KEY_FRAME ||
+		       !(av1->flags & V4L2_AV1_FRAME_FLAG_SHOW_FRAME);
+	default:
+		return true;
+	}
+}
+
 void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
 			struct avd_run *run)
 {
@@ -1362,7 +1409,8 @@ void avd_frame_run_init(struct avd_ctx *ctx, struct avd_frame *f,
 	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
 
 	if (avd_fifo_size(ctx->decoded_fmt.fmt.pix_mp.width,
-			  ctx->decoded_fmt.fmt.pix_mp.height) > ctx->fifo_size)
+			  ctx->decoded_fmt.fmt.pix_mp.height) > ctx->fifo_size ||
+	    avd_need_key(ctx))
 		run->setup_err = -EINVAL;
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
@@ -1407,6 +1455,8 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 		dev_err_ratelimited(ctx->dev->dev,
 				    "request controls not applied (%d), failing the frame\n",
 				    run->setup_err);
+	else if (avd_need_key(ctx))
+		run->setup_err = -EINVAL;
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
 	avd_ref_publish(ctx, dst, run->bufs.src->vb2_buf.timestamp);

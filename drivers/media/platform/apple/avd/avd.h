@@ -416,6 +416,8 @@ struct avd_ctx {
 	unsigned int hw_errors;
 	/* Too many hardware errors: fail every frame until streaming restarts. */
 	bool broken;
+	/* A picture was refused: only a key picture decodes, see avd_need_key(). */
+	bool need_key;
 	bool session_started;
 	u64 session_generation;
 	enum avd_frame_dep next_dep;

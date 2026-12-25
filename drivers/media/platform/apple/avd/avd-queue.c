@@ -254,7 +254,8 @@ static void avd_retire(struct avd_dev *avd)
 			state = f->status ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
 			if (!f->status && !f->scheduler_held) {
 				ctx->hw_errors = 0;
-			} else if (f->status && ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
+			} else if (f->status && !f->refused &&
+				   ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
 				   !ctx->broken) {
 				ctx->broken = true;
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
@@ -741,8 +742,14 @@ static void avd_queue_submit_work(struct work_struct *work)
 		ret = ctx->coded_fmt_desc->ops->run(ctx);
 		avd->building = NULL;
 	}
+	if (ret == -EINVAL) {
+		/* The picture is at fault. The next key picture starts afresh. */
+		f->refused = true;
+		ctx->need_key = true;
+	}
 	if (ret)
 		goto fail;
+	ctx->need_key = false;
 	ctx->next_dep = ops ? f->dep : AVD_DEP_PREV_DONE;
 	if ((ops && (f->src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)) ||
 	    (!ops && avd->compat_held)) {

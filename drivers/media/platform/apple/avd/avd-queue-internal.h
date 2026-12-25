@@ -36,6 +36,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->state = AVD_FRAME_RESERVED;
 	f->dep = AVD_DEP_NONE;
 	f->status = 0;
+	f->refused = false;
 	f->vp_done = false;
 	f->vp_retired = false;
 	f->skip_vp_done = false;

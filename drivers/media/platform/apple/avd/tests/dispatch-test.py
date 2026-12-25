@@ -243,7 +243,7 @@ struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
- bool draining,broken; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
+ bool draining,broken,need_key; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
  u32 width,height;
@@ -678,16 +678,16 @@ int main(void) {
  prepare_result=-EINVAL;m[0].src=&src[5];m[0].dst=&dst[5];submit(&c[0]);
  assert(!running&&!src[5].done&&!dst[5].done);avd_retire(&d);
  assert(src[5].done&&dst[5].done&&!dst[5].vb2_buf.h264_intra);
- c[0].broken=false;prepare_result=0;
+ assert(!c[0].broken&&c[0].need_key);prepare_result=0;
  /* A rejected intermediate slice retains CAPTURE until its final/error slice. */
  struct vb2_v4l2_buffer rejected={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},
   rejected_dst={},rejected_last={};
  prepare_result=-EINVAL;m[0].src=&rejected;m[0].dst=&rejected_dst;submit(&c[0]);
  assert(running==&c[0]&&!rejected.done&&!rejected_dst.done);avd_retire(&d);
  assert(!running&&rejected.done&&!rejected_dst.done&&rejected_dst.is_held&&!d.inflight);
- m[0].src=&rejected_last;submit(&c[0]);
+ m[0].src=&rejected_last;submit(&c[0]);avd_retire(&d);
  assert(!running&&rejected_last.done&&rejected_dst.done&&!d.inflight);
- c[0].broken=false;prepare_result=0;
+ assert(rejected_dst.result==VB2_BUF_STATE_ERROR&&!c[0].broken);prepare_result=0;c[0].need_key=false;
  /* PM failure and stopped-stream dispatch finish the current job once and complete request controls. */
  {
   int req_pm = 0, req_drain = 0;
