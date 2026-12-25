@@ -12410,6 +12410,48 @@ mod tests {
         }
     }
 
+    /// T6030: a sleep refused while devices suspend leaves the firmware running, so clients keep
+    /// the GPU. One refused after the stop still parks it.
+    #[test]
+    fn test_early_wake_before_late_stop_keeps_firmware() {
+        use sleep::{CompleteAction as CA, EarlyStop, StageAController as Ctl};
+        use sleep::{StageAQuiescence as Q, StageAState as St};
+        let live = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        // The callbacks in the PM core's order. The sleep is refused after the first `passed`.
+        let refused = |linked, passed: usize| {
+            let mut c = Ctl::new();
+            checks!(!c.is_quiesced(), c.begin_prepare_live(true, live, 9, true).is_ok(),
+                    c.is_quiesced());
+            let stop = sleep::early_stop_callback(linked);
+            let ran = [Some(EarlyStop::Prepare), None, Some(EarlyStop::SuspendLate)]
+                .iter().take(passed).any(|&cb| cb == Some(stop));
+            (c.on_complete_for(ran, ran, false, 9, false, true), c)
+        };
+        // Refused in another device's `.prepare` or `.suspend`, or before the GPU's late stop.
+        for passed in [1, 2] {
+            let (action, ctl) = refused(true, passed);
+            eqs!(action => CA::AbortedBeforeStop, ctl.state() => St::Running);
+            checks!(ctl.allows_open());
+        }
+        eqs!(refused(true, 3).0 => CA::ParkRefused);
+        // Nothing orders the GPU before the PMP: the stop stays in `.prepare`.
+        for passed in [1, 2, 3] {
+            let (action, ctl) = refused(false, passed);
+            eqs!(action => CA::ParkRefused);
+            checks!(!ctl.is_quiesced());
+        }
+    }
+
+    /// A PMP that has not bound yet must not leave the early stop in place for the whole boot.
+    #[test]
+    fn test_unbound_pmp_defers_probe() {
+        eqs!(sleep::pmp_linked(Err(EPROBE_DEFER)) => Err(EPROBE_DEFER),
+             sleep::pmp_linked(Ok(())) => Ok(true));
+        for e in [ENODEV, EINVAL] {
+            eqs!(sleep::pmp_linked(Err(e)) => Ok(false));
+        }
+    }
+
     #[test]
     fn test_kick_gate_during_sleep() {
         use fw::{kick_gate_sleep_step as s, AtSleep as A, KickGateStep as K};

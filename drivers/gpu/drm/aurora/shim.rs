@@ -529,6 +529,7 @@ shim_result!(
         dev: *mut bindings::device, compat: *const c_char,
     ): c_int;
     fn sleep_pd_init => aurora_shim_sleep_pd_init(dev: *mut bindings::device): i32;
+    fn sleep_link_pmp => aurora_shim_sleep_link_pmp(dev: *mut bindings::device): i32;
     fn sleep_deep_veto => aurora_shim_sleep_deep_veto(
         dev: *mut bindings::device,
         vetoes: unsafe extern "C" fn(*mut bindings::device) -> bool,

@@ -6177,6 +6177,19 @@ int aurora_shim_sleep_pd_init(struct device *dev)
 	return 0;
 }
 
+/*
+ * The GPU then goes through each phase of a suspend before the PMP that its DT node names.
+ * -EPROBE_DEFER: that PMP is enabled and has not bound yet.
+ */
+int aurora_shim_sleep_link_pmp(struct device *dev)
+{
+	struct device_node *np = of_parse_phandle(dev->of_node, "apple,pmp", 0);
+	bool available = np && of_device_is_available(np);
+
+	of_node_put(np);
+	return available ? apple_pmp_link_device(dev) : -ENODEV;
+}
+
 int aurora_shim_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware)
 {
 	struct aurora_sleep_pd *hold;

@@ -6008,6 +6008,8 @@ pub(crate) struct Firmware {
     stage_a_sram: Mutex<Option<crate::sleep::SramSnapshot>>,
     stage_a_commit: AtomicU64,
     stage_a_saved_ps: AtomicU32,
+    /// A device link makes the GPU suspend before the PMP.
+    stage_a_pmp_linked: AtomicBool,
     sleep_paused: AtomicBool,
     sleep_drained: AtomicBool,
     /// With `sleep_paused`: the sleep was refused and firmware stays stopped until the next one.
@@ -6696,6 +6698,7 @@ impl Firmware {
                 stage_a <- new_mutex!(stage_a_init),
                 stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
+                stage_a_pmp_linked: AtomicBool::new(false),
                 sleep_paused: AtomicBool::new(false), sleep_drained: AtomicBool::new(false),
                 sleep_refused: AtomicBool::new(false), s2idle_paused: AtomicBool::new(false),
                 sleep_epoch: AtomicU64::new(0),
@@ -14713,8 +14716,45 @@ impl Firmware {
         }
     }
 
-    /// Saves the SGX SRAM and stops the firmware in `.prepare`. An error means it still runs.
+    fn stage_a_early_stop(&self) -> crate::sleep::EarlyStop {
+        crate::sleep::early_stop_callback(self.stage_a_pmp_linked.load(Ordering::Acquire))
+    }
+
+    /// Called at probe. Without the link the firmware stops in `.prepare`.
+    pub(crate) fn stage_a_set_pmp_linked(&self, linked: bool) {
+        self.stage_a_pmp_linked.store(linked, Ordering::Release);
+    }
+
+    /// Every device is through `.suspend` and the PMP still runs: stops the firmware that
+    /// `.prepare` left running. After an error it still runs, and `.complete` reopens the GPU.
+    pub(crate) fn stage_a_suspend_late(&self) -> Result {
+        if self.spec.sleep_stop != crate::chip::SleepStop::Prepare
+            || self.stage_a_early_stop() != crate::sleep::EarlyStop::SuspendLate
+            || !self.stage_a.lock().is_quiesced()
+        {
+            return Ok(());
+        }
+        if !self.is_healthy() || self.any_work_in_flight()
+            || self.kick_in_flight.load(Ordering::Acquire) != 0
+        {
+            return Err(EBUSY);
+        }
+        let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+        store_ptr(&self.stage_a_commit, self.stage_a_stop_now(peers)?);
+        Ok(())
+    }
+
+    /// Saves the SGX SRAM and stops the firmware. An error means it still runs.
     fn stage_a_stop_now(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
+        let stopped = self.stage_a_save_and_stop(peers);
+        if stopped.is_err() {
+            *self.stage_a_sram.lock() = None;
+            if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
+        }
+        stopped
+    }
+
+    fn stage_a_save_and_stop(&self, peers: [shim::SleepPeer; 2]) -> Result<*mut c_void> {
         // The stop saves the GFX word with automatic PM off, so the restart raises the domain
         // to stay on until the SRAM is back and the firmware runs.
         if crate::sleep::stop_holds_gpu(self.spec) { self.pause_auto_pm()?; }
@@ -14738,12 +14778,10 @@ impl Firmware {
                 return Err(EBUSY);
             }
             if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-                let stopped = self.stage_a_stop_now(peers);
-                if stopped.is_err() {
-                    *self.stage_a_sram.lock() = None;
-                    if crate::sleep::stop_holds_gpu(self.spec) { self.enable_auto_pm(); }
-                }
-                return stopped;
+                return match self.stage_a_early_stop() {
+                    crate::sleep::EarlyStop::Prepare => self.stage_a_stop_now(peers),
+                    crate::sleep::EarlyStop::SuspendLate => Ok(core::ptr::null_mut()),
+                };
             }
             let runtime = if self.spec.is_tier3() {
                 let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
