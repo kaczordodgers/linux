@@ -27,7 +27,7 @@
 #define APPLE_PMU_RTC_ARM		BIT(6)
 #define APPLE_PMU_RTC_ALARM		BIT(0)
 #define APPLE_PMU_RTC_HZ_SHIFT	16
-/* The suspend-to-idle limit, where the alarm is all that wakes the system. */
+/* How far ahead an alarm inside the sentinel windows below may be, in seconds */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
 /*
  * Firmware leaves unscheduled comparators near the end of 32-bit time, either
@@ -123,7 +123,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.event = 0x0c,
 	.event_bit = BIT(0),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 /* M1 Pro, Max and Ultra (t600x), offset in 1/32768 s */
@@ -137,7 +138,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_maverick = {
 	.event_bit = BIT(0),
 	.control_event_bit = BIT(1),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: firmware-driven deep sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 struct apple_pmu_rtc {
@@ -1206,6 +1208,28 @@ static void apple_pmu_rtc_test_suspend_alarm_due(struct kunit *test)
 	pm_suspend_clear_flags();
 }
 
+/* Every PMU wakes its Mac from a firmware sleep, so none may stop at an hour. */
+static void apple_pmu_rtc_test_alarm_range(struct kunit *test)
+{
+	struct apple_pmu_rtc_test_ctx *ctx = apple_pmu_rtc_test_setup(test, 7);
+	const struct of_device_id *id;
+	const s64 epoch = 0;
+
+	for (id = apple_pmu_rtc_match; id->compatible[0]; id++) {
+		ctx->rtc->hw = id->data;
+		ctx->rtc->base = ctx->rtc->hw->base;
+		put_unaligned_le64(1000ULL << APPLE_PMU_RTC_HZ_SHIFT,
+				   &ctx->regs[ctx->rtc->hw->counter]);
+
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmu_rtc_validate_alarm(ctx->rtc, 1000 + 86400,
+								       &epoch),
+				    0, "%s", id->compatible);
+		/* What firmware leaves behind is still no alarm. */
+		KUNIT_EXPECT_EQ_MSG(test, apple_pmu_rtc_validate_alarm(ctx->rtc, U32_MAX, &epoch),
+				    -ERANGE, "%s", id->compatible);
+	}
+}
+
 static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_lifo_teardown),
 	KUNIT_CASE(apple_pmu_rtc_test_register_fail_no_disable),
@@ -1213,6 +1237,7 @@ static struct kunit_case apple_pmu_rtc_test_cases[] = {
 	KUNIT_CASE(apple_pmu_rtc_test_release_irq_race),
 	KUNIT_CASE(apple_pmu_rtc_test_no_irq_lifecycle),
 	KUNIT_CASE(apple_pmu_rtc_test_suspend_alarm_due),
+	KUNIT_CASE(apple_pmu_rtc_test_alarm_range),
 	{}
 };
 
