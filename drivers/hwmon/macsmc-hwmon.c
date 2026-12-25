@@ -211,6 +211,10 @@ struct macsmc_hwmon_fans {
 	/* Filtered temperature for active fan cooling (smooths brief rise spikes). */
 	bool temp_valid;
 	int temp_mc;
+	/* The last filtered temperature the governor acted on: the filter steps from it. */
+	int temp_ref;
+	bool temp_judged;
+	unsigned long temp_ref_jiffies;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
 	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
@@ -2732,6 +2736,7 @@ static void macsmc_hwmon_die_unregister(void *data)
  */
 #define MACSMC_FAN_BALANCED_LEAD_MC	10000
 #define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
+#define MACSMC_FAN_POLL_MS		3000
 
 static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
 					     int temp)
@@ -2766,7 +2771,7 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	long hottest;
 	int profile = -ENODEV;
-	int ret;
+	int ref, ret;
 
 	if (hwmon->die_count) {
 		ret = macsmc_hwmon_die_hottest(hwmon, temp);
@@ -2796,18 +2801,43 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
 	 * do not ramp fans abruptly, while sustained loads converge and >= 95 C
 	 * responds immediately.
+	 *
+	 * User space reads of the zone come here too and must not step the filter,
+	 * so step from the last reading that a trend was taken from. A governor
+	 * that takes no trend steps it by time.
 	 */
 	guard(mutex)(&hwmon->fan.lock);
-	if (!hwmon->fan.temp_valid || *temp >= 95000 ||
-	    *temp <= hwmon->fan.temp_mc || *temp - hwmon->fan.temp_mc <= 500)
+	if (!hwmon->fan.temp_valid)
+		hwmon->fan.temp_mc = *temp;
+	if (!hwmon->fan.temp_valid || hwmon->fan.temp_judged ||
+	    time_after(jiffies, hwmon->fan.temp_ref_jiffies +
+				msecs_to_jiffies(2 * MACSMC_FAN_POLL_MS))) {
+		hwmon->fan.temp_ref = hwmon->fan.temp_mc;
+		hwmon->fan.temp_ref_jiffies = jiffies;
+		hwmon->fan.temp_judged = false;
+	}
+	ref = hwmon->fan.temp_ref;
+	if (*temp >= 95000 || *temp <= ref || *temp - ref <= 500)
 		hwmon->fan.temp_mc = *temp;
 	else
-		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
+		hwmon->fan.temp_mc = ref + (*temp - ref) / 3;
 	*temp = hwmon->fan.temp_mc;
 	/* The watch reapplies demand even when the trip state stays fixed. */
 	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, *temp);
 	hwmon->fan.temp_valid = true;
 	return 0;
+}
+
+/* Only the governor asks, after the core took a reading. The core's own trend is right. */
+static int macsmc_fan_get_trend(struct thermal_zone_device *tz,
+				const struct thermal_trip *trip,
+				enum thermal_trend *trend)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&hwmon->fan.lock);
+	hwmon->fan.temp_judged = true;
+	return -ENODATA;
 }
 
 static int macsmc_fan_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
@@ -2863,6 +2893,7 @@ static bool macsmc_fan_should_bind(struct thermal_zone_device *tz,
 
 static const struct thermal_zone_device_ops macsmc_fan_zone_ops = {
 	.get_temp = macsmc_fan_get_temp,
+	.get_trend = macsmc_fan_get_trend,
 	.should_bind = macsmc_fan_should_bind,
 };
 
@@ -2903,7 +2934,8 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 
 	tz = thermal_zone_device_register_with_trips("macsmc_fans", trips,
 						     ARRAY_SIZE(trips), hwmon,
-						     &macsmc_fan_zone_ops, &params, 0, 3000);
+						     &macsmc_fan_zone_ops, &params, 0,
+						     MACSMC_FAN_POLL_MS);
 	if (IS_ERR(tz))
 		return tz;
 	ret = devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);

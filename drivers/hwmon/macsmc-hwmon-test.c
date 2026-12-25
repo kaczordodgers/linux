@@ -2625,6 +2625,60 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ftst_writes, 2);
 }
 
+/* Reading the zone's temp file must not feed the spike filter. */
+static void macsmc_fan_test_cooling_readers(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct thermal_zone_device *tz;
+	int temp;
+
+	fan_test_cooling_init(test, t);
+	tz = macsmc_fan_register(&t->hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	t->temp[0] = t->temp[1] = 0x42480000; /* 50 C */
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+
+	/* A monitoring tool reads the zone while the die is briefly at 80 C. */
+	t->temp[0] = FAN_TEST_T80;
+	t->hwmon.die_cache_valid = false;
+	for (int i = 0; i < 6; i++)
+		KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &temp), 0);
+
+	/* The next poll is the first one to see it: 50 C to 60 C, no fan. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 0);
+	KUNIT_EXPECT_EQ(test, t->hwmon.fan.temp_mc, 60000);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+
+	/* A load that stays still brings the fans up. */
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 1);
+	KUNIT_EXPECT_EQ(test, t->hwmon.fan.temp_mc, 66666);
+}
+
+/* A governor that takes no trend still gets a filter that moves, by time. */
+static void macsmc_fan_test_cooling_no_trend(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon_fans *fans = &t->hwmon.fan;
+	struct thermal_zone_device *tz;
+	int temp;
+
+	fan_test_cooling_init(test, t);
+	tz = macsmc_fan_register(&t->hwmon);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
+	t->temp[0] = t->temp[1] = 0x42480000; /* 50 C */
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+
+	t->temp[0] = FAN_TEST_T80;
+	t->hwmon.die_cache_valid = false;
+	KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 60000);
+	KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 60000);
+	fans->temp_ref_jiffies = jiffies - msecs_to_jiffies(2 * MACSMC_FAN_POLL_MS) - 1;
+	KUNIT_ASSERT_EQ(test, thermal_zone_get_temp(tz, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 66666);
+}
+
 static void macsmc_fan_test_cooling_profiles(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -3588,6 +3642,8 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_watch_kernel),
 #if IS_ENABLED(CONFIG_THERMAL)
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
+	KUNIT_CASE(macsmc_fan_test_cooling_readers),
+	KUNIT_CASE(macsmc_fan_test_cooling_no_trend),
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),
 	KUNIT_CASE(macsmc_fan_test_cooling_guard_pm),
