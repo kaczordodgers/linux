@@ -405,7 +405,8 @@ struct effect_job {
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
  * @mtp_palm_classed: MTP contact IDs the controller classed as palms in the
  *                    previous report.
- * @mtp_palm_reset: Clear MTP palm tracking after resume or a controller reset.
+ * @mtp_palm_reset: End the touches and clear MTP palm tracking after resume or a
+ *                  controller reset.
  * @ntouches: Number of touches in most recent touch report.
  * @scroll_accel: Number of consecutive scroll motions.
  * @scroll_jiffies: Time of last scroll motion.
@@ -1235,6 +1236,27 @@ static void magicmouse_haptic_push_contact(struct magicmouse_haptic_contact *con
 	(*n_contacts)++;
 }
 
+/*
+ * After resume or a controller reset, forget the contacts from before it. The
+ * lift of a finger that left the pad meanwhile was never reported, and the
+ * input core releases keys on suspend but no slots: the next finger would go
+ * on with the old touch. A frame without contacts ends every open one. Do it
+ * here rather than on suspend, which frames can still follow.
+ */
+static void magicmouse_mtp_handle_reset(struct magicmouse_sc *msc)
+{
+	if (!atomic_xchg(&msc->mtp_palm_reset, 0))
+		return;
+
+	msc->mtp_paths = MTP_PATH_UNDECIDED;
+	bitmap_zero(msc->mtp_landed, U8_MAX + 1);
+	bitmap_zero(msc->mtp_palm_ids, U8_MAX + 1);
+	bitmap_zero(msc->mtp_palm_classed, U8_MAX + 1);
+
+	input_mt_sync_frame(msc->input);
+	input_sync(msc->input);
+}
+
 static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 					 const struct tp26_contact *contacts, u32 count)
 {
@@ -1242,10 +1264,7 @@ static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 	DECLARE_BITMAP(candidates, U8_MAX + 1) = {};
 	unsigned int i;
 
-	if (atomic_xchg(&msc->mtp_palm_reset, 0)) {
-		bitmap_zero(msc->mtp_palm_ids, U8_MAX + 1);
-		bitmap_zero(msc->mtp_palm_classed, U8_MAX + 1);
-	}
+	magicmouse_mtp_handle_reset(msc);
 
 	for (i = 0; i < count; i++) {
 		const struct tp26_contact *c = &contacts[i];
@@ -1449,12 +1468,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		buttons = ((const struct tp_header *)data)->buttons;
 	}
 
-	if (atomic_xchg(&msc->mtp_palm_reset, 0)) {
-		msc->mtp_paths = MTP_PATH_UNDECIDED;
-		bitmap_zero(msc->mtp_landed, U8_MAX + 1);
-		bitmap_zero(msc->mtp_palm_ids, U8_MAX + 1);
-		bitmap_zero(msc->mtp_palm_classed, U8_MAX + 1);
-	}
+	magicmouse_mtp_handle_reset(msc);
 
 	touch_states = msc->mtp_touch_states;
 	/* C1FE has path states but no verified standard hand class. */
@@ -1640,6 +1654,7 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 		n++;
 	}
 
+	magicmouse_mtp_handle_reset(msc);
 	input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
 
 	for (i = 0; i < n; i++) {
@@ -4671,6 +4686,85 @@ static void test_tp26_palm_force(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(255, msc->mtp_palm_ids));
 }
 
+#ifdef CONFIG_PM
+static int magicmouse_test_tracking_id(struct magicmouse_sc *msc)
+{
+	return input_mt_get_value(&msc->input->mt->slots[0], ABS_MT_TRACKING_ID);
+}
+
+/* The lift of a finger that left the pad during a power-off sleep is lost. */
+static void test_touch_ends_over_sleep(struct kunit *test)
+{
+	struct {
+		struct tp_mouse_report mouse;
+		struct tp_header header;
+		struct tp_finger finger;
+	} __packed frame = {
+		.mouse.report_id = SPI_REPORT_ID,
+		.header.num_fingers = 1,
+		.finger.touch_major = cpu_to_le16(400),
+	};
+	/* One contact record in the touching phase, all of its floats zero. */
+	u8 v2[MTP_V2_PAYLOAD + 8 + MTP_V2_RECORD_SIZE] = {
+		[0] = MTP_V2_REPORT_ID,
+		[MTP_V2_SECTION] = MTP_V2_SECTION_TAG,
+		[MTP_V2_SECTION + 1] = 8,
+		[MTP_V2_SECTION + 2] = MTP_V2_RECORD_SIZE,
+		[MTP_V2_SECTION + 3] = 8 + MTP_V2_RECORD_SIZE,
+		[MTP_V2_COUNT] = 1,
+		[MTP_V2_PAYLOAD + 8 + 2] = 4,
+	};
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	int i, id;
+
+	st = magicmouse_lifecycle_setup(test, BUS_SPI, SPI_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	INIT_DEFERRABLE_WORK(&msc->work, magicmouse_enable_mt_work);
+	hid_set_drvdata(st->hdev, msc);
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_spi(st->input, st->hdev), 0);
+
+	/* Contacts matched by position, by path ID and in the K114c report. */
+	for (i = 0; i < 3; i++) {
+		u8 *data = i < 2 ? (u8 *)&frame : v2;
+		int size = i < 2 ? sizeof(frame) : sizeof(v2);
+		int (*event)(struct hid_device *hdev, struct hid_report *report,
+			     u8 *data, int size) =
+			i < 2 ? magicmouse_raw_event_spi : magicmouse_raw_event_dockchannel;
+
+		frame.finger.unknown1 =
+			cpu_to_le16(i ? MAGICMOUSE_MTP_STATE_TOUCHING << 8 | 1 : 0);
+		atomic_set(&msc->mtp_palm_reset, 1);
+		KUNIT_ASSERT_EQ(test, event(st->hdev, NULL, data, size), 1);
+		id = magicmouse_test_tracking_id(msc);
+		KUNIT_ASSERT_GE(test, id, 0);
+
+		/* The same touch goes on as long as the controller runs. */
+		event(st->hdev, NULL, data, size);
+		KUNIT_EXPECT_EQ(test, magicmouse_test_tracking_id(msc), id);
+
+		magicmouse_suspend(st->hdev, PMSG_SUSPEND);
+		magicmouse_reset_resume(st->hdev);
+		cancel_delayed_work_sync(&msc->work);
+
+		event(st->hdev, NULL, data, size);
+		KUNIT_EXPECT_GE(test, magicmouse_test_tracking_id(msc), 0);
+		KUNIT_EXPECT_NE_MSG(test, magicmouse_test_tracking_id(msc), id,
+				    "layout %d: the old touch goes on", i);
+
+		/* Lift it, so that the next layout starts with an empty pad. */
+		input_mt_sync_frame(msc->input);
+		input_sync(msc->input);
+	}
+}
+#endif
+
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 struct magicmouse_press_test {
 	struct magicmouse_lifecycle_state *st;
@@ -4922,6 +5016,9 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_resting_palm_never_clicks),
 	KUNIT_CASE(test_palm_during_held_click),
 	KUNIT_CASE(test_held_click_confirmed_palm),
+#endif
+#ifdef CONFIG_PM
+	KUNIT_CASE(test_touch_ends_over_sleep),
 #endif
 	{}
 };
