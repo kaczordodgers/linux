@@ -2201,6 +2201,9 @@ static int bcm4377_resume_recovery_sync(struct hci_dev *hdev, void *data)
 	if (ret && epoch == bcm4377->resume_epoch && !bcm4377->resume_blocked &&
 	    bcm4377_resume_recovery_safe(hdev))
 		bcm4377_queue_rebind(bcm4377, "in-place resume recovery failed", true);
+	/* The one recovery of this resume is used: later timeouts rebind. */
+	if (!ret && epoch == bcm4377->resume_epoch)
+		bcm4377->resume_guarded = false;
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 	return ret;
 }

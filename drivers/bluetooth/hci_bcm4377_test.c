@@ -1021,6 +1021,60 @@ static void bcm4377_resume_recovery_unblock_and_sleep_finish_test(struct kunit *
 	KUNIT_EXPECT_TRUE(test, bcm4377->resume_blocked);
 }
 
+static int bcm4377_test_reopen(struct hci_dev *hdev)
+{
+	return 0;
+}
+
+static int bcm4377_test_reset_close(struct hci_dev *hdev)
+{
+	bcm4377_resume_recovery_invalidate(hci_get_drvdata(hdev));
+	return 0;
+}
+
+/*
+ * The first timeout after a resume recovers in place. Once that worked, a
+ * later timeout must get the ordinary rebind again, not be ignored.
+ */
+static void bcm4377_resume_recovery_success_restores_rebind_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_init_resume_recovery(test, bcm4377);
+	u64 epoch = 3;
+	int ret;
+
+	hdev->workqueue = alloc_ordered_workqueue("bcm4377-kunit", 0);
+	KUNIT_ASSERT_NOT_NULL(test, hdev->workqueue);
+	hdev->bus = HCI_VIRTUAL;
+	hdev->open = bcm4377_test_reopen;
+	hdev->close = bcm4377_test_reset_close;
+	hdev->bdaddr.b[0] = 1;
+	/* Reopen without HCI commands: nothing here answers them. */
+	hci_dev_set_flag(hdev, HCI_UNCONFIGURED);
+	/* The close drops the reference of a controller that is up. */
+	hci_dev_hold(hdev);
+
+	bcm4377->resume_epoch = epoch;
+	bcm4377->resume_guarded = true;
+
+	hci_req_sync_lock(hdev);
+	ret = bcm4377_resume_recovery_sync(hdev, &epoch);
+	hci_req_sync_unlock(hdev);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, bcm4377->resume_epoch, epoch);
+	KUNIT_EXPECT_TRUE(test, test_bit(HCI_UP, &hdev->flags));
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	bcm4377_hci_timeout(hdev);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	if (test_and_clear_bit(HCI_UP, &hdev->flags))
+		hci_dev_put(hdev);
+	destroy_workqueue(hdev->workqueue);
+	hdev->workqueue = NULL;
+}
+
 /*
  * Recreating a transfer ring after unacknowledged H2D frames must clear
  * ring->msgids (and any stale ring->events pointers) alongside bumping
@@ -2038,6 +2092,7 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_open_reset_removing_test),
 	KUNIT_CASE(bcm4377_resume_power_lost_unblocks_timeout_test),
 	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
+	KUNIT_CASE(bcm4377_resume_recovery_success_restores_rebind_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_resets_msgids_test),
 	KUNIT_CASE(bcm4377_hci_close_needs_reset_locks_rings_test),
 	KUNIT_CASE(bcm4377_wait_for_state_ignores_signal_test),
