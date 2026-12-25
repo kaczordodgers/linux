@@ -40,6 +40,7 @@
 
 #define SPIHID_DEF_WAIT msecs_to_jiffies(1000)
 #define SPIHID_GET_REPORT_ATTEMPTS 3
+#define SPIHID_INFO_ATTEMPTS 3
 
 #define SPIHID_MAX_INPUT_REPORT_SIZE 0x800
 
@@ -441,12 +442,6 @@ static u32 spihid_vendor_id(const struct spihid_apple *spihid)
 	return smp_load_acquire(&spihid->vendor_id);
 }
 
-static u32 spihid_iface_max_input_len(const struct spihid_interface *iface)
-{
-	/* Pairs with smp_store_release() in spihid_process_iface_info(). */
-	return smp_load_acquire(&iface->max_input_report_len);
-}
-
 static bool spihid_status_booted(const struct spihid_apple *spihid)
 {
 	/* Pairs with smp_store_release() in spihid_process_read(). */
@@ -824,7 +819,7 @@ static bool spihid_process_iface_info(struct spihid_apple *spihid, u32 num,
 			iface->name[name_len] = '\0';
 		}
 
-		/* Pairs with smp_load_acquire() in spihid_iface_max_input_len(). */
+		/* Pairs with smp_load_acquire() in spihid_request_info(). */
 		smp_store_release(&iface->max_input_report_len,
 				  max_input_report_len);
 
@@ -1281,6 +1276,36 @@ static void spihid_apple_core_stop(struct spihid_apple *spihid)
 	spihid->ops->power_off(spihid->ops);
 }
 
+/*
+ * Request device information until its reply has set *@done. The reply comes as
+ * a packet of its own, and one that fails its CRC is dropped. These requests
+ * only read, so send the request again instead of failing probe, which would
+ * leave the machine without its keyboard and trackpad.
+ */
+static int spihid_request_info(struct spihid_apple *spihid, u8 report, u8 device,
+			       u16 resp_len, const u32 *done)
+{
+	int attempt, err;
+
+	for (attempt = 0; attempt < SPIHID_INFO_ATTEMPTS; attempt++) {
+		err = spihid_apple_request(spihid, SPIHID_DEVICE_ID_INFO, 0x20,
+					   report, device, resp_len, NULL, 0, NULL);
+		if (err < 0)
+			return err;
+		err = wait_event_interruptible_timeout(spihid->wait,
+						       /* Pairs with the reply's handler. */
+						       smp_load_acquire(done),
+						       SPIHID_DEF_WAIT);
+		if (err)
+			return err < 0 ? err : 0;
+		dev_warn(&spihid->spidev->dev,
+			 "no reply to info request 0x%02x for 0x%02x\n",
+			 report, device);
+	}
+
+	return -ETIMEDOUT;
+}
+
 int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops)
 {
 	struct device *dev = &spi->dev;
@@ -1365,13 +1390,9 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 
 	/* request device information */
 	dev_dbg(dev, "request device info");
-	err = spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
-	if (err < 0)
-		goto err_stop;
-	err = wait_event_interruptible_timeout(spihid->wait,
-					       spihid_vendor_id(spihid),
-					       SPIHID_DEF_WAIT);
-	if (err == 0)
+	err = spihid_request_info(spihid, 0x01, SPIHID_DEVICE_ID_INFO, 0,
+				  &spihid->vendor_id);
+	if (err == -ETIMEDOUT)
 		err = -ENODEV;
 	if (err < 0) {
 		dev_err(dev, "waiting for device info failed: %d", err);
@@ -1385,15 +1406,8 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request interface info 0x%02x", i);
-		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x02, i,
-					   SPIHID_DESC_MAX, NULL, 0, NULL);
-		if (err < 0)
-			goto err_stop;
-		err = wait_event_interruptible_timeout(spihid->wait,
-						       spihid_iface_max_input_len(iface),
-						       SPIHID_DEF_WAIT);
-		if (err == 0)
-			err = -ETIMEDOUT;
+		err = spihid_request_info(spihid, 0x02, i, SPIHID_DESC_MAX,
+					  &iface->max_input_report_len);
 		if (err < 0) {
 			dev_err(dev,
 				"waiting for interface 0x%02x info failed: %d",
@@ -1409,15 +1423,8 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 		if (!iface)
 			continue;
 		dev_dbg(dev, "request hid report desc 0x%02x", i);
-		err = spihid_apple_request(spihid, 0xd0, 0x20, 0x10, i,
-					   SPIHID_DESC_MAX, NULL, 0, NULL);
-		if (err < 0)
-			goto err_stop;
-		err = wait_event_interruptible_timeout(spihid->wait,
-						       spihid_hid_desc_len(iface),
-						       SPIHID_DEF_WAIT);
-		if (err == 0)
-			err = -ETIMEDOUT;
+		err = spihid_request_info(spihid, 0x10, i, SPIHID_DESC_MAX,
+					  &iface->hid_desc_len);
 		if (err < 0) {
 			dev_err(dev,
 				"waiting for HID report desc 0x%02x failed: %d",
