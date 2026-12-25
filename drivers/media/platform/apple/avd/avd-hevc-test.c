@@ -448,6 +448,71 @@ static void avd_hevc_weights_test(struct kunit *test)
 						    &ep, 1, 100), c->ret);
 }
 
+/*
+ * The slots that the slices name must differ in their low three bits, and each
+ * index must still name the same picture. The first picture is picture 31 of
+ * RPS_E_qualcomm_5, whose references 5 and 13 the hardware took for one.
+ */
+static void avd_hevc_order_refs_test(struct kunit *test)
+{
+	static const u8 l0[2][3] = { { 5, 4, 0xff }, { 14, 5, 15 } };
+	static const u8 l1[2][3] = { { 13, 5, 4 }, { 7, 7, 7 } };
+	/* 7 is only in the L1 of a P slice, so it is not a reference */
+	static const u8 order[15] = {
+		4, 5, 13, 14, 0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12
+	};
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 3, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	decode->num_active_dpb_entries = 15;
+	for (int i = 0; i < 15; i++) {
+		decode->dpb[i].timestamp = 1000 + i;
+		decode->dpb[i].pic_order_cnt_val = i;
+	}
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[2].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	for (int i = 0; i < 2; i++) {
+		sl[i].num_ref_idx_l0_active_minus1 = 2;
+		sl[i].num_ref_idx_l1_active_minus1 = 2;
+		memcpy(sl[i].ref_idx_l0, l0[i], sizeof(l0[i]));
+		memcpy(sl[i].ref_idx_l1, l1[i], sizeof(l1[i]));
+	}
+
+	avd_hevc_order_refs(decode, sl, 3);
+
+	KUNIT_EXPECT_EQ(test, decode->num_active_dpb_entries, 15);
+	for (int i = 0; i < 15; i++) {
+		KUNIT_EXPECT_EQ(test, decode->dpb[i].timestamp, 1000 + order[i]);
+		KUNIT_EXPECT_EQ(test, decode->dpb[i].pic_order_cnt_val, order[i]);
+	}
+	for (int i = 0; i < 2; i++)
+		for (int j = 0; j < 3; j++) {
+			if (l0[i][j] >= 15)
+				KUNIT_EXPECT_EQ(test, sl[i].ref_idx_l0[j], l0[i][j]);
+			else
+				KUNIT_EXPECT_EQ(test, order[sl[i].ref_idx_l0[j]], l0[i][j]);
+			KUNIT_EXPECT_EQ(test, order[sl[i].ref_idx_l1[j]], l1[i][j]);
+		}
+
+	/* Slots 0 to 7 cannot be mistaken for each other: nothing moves. */
+	decode->num_active_dpb_entries = 8;
+	for (int i = 0; i < 8; i++)
+		decode->dpb[i].timestamp = 2000 + i;
+	sl[0].ref_idx_l0[0] = 7;
+	sl[0].ref_idx_l0[1] = 3;
+	avd_hevc_order_refs(decode, sl, 1);
+	for (int i = 0; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, decode->dpb[i].timestamp, 2000 + i);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[0], 7);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[1], 3);
+}
+
 /* A slice only fits after the ones before it. */
 static void avd_hevc_two_slices_test(struct kunit *test)
 {
@@ -748,6 +813,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 			 avd_hevc_tile_scratch_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
 	KUNIT_CASE_PARAM(avd_hevc_weights_test, avd_hevc_weights_gen_params),
+	KUNIT_CASE(avd_hevc_order_refs_test),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
