@@ -60,7 +60,10 @@ use kernel::{
         Device as DmaDevice,
         DmaMask, //
     },
-    error::from_err_ptr,
+    error::{
+        from_err_ptr,
+        to_result, //
+    },
     new_mutex,
     new_spinlock,
     platform,
@@ -567,6 +570,29 @@ impl WorkItem<HPAI_START_WORK> for SndSocT8140AopData {
     }
 }
 
+/// Runs a jack direction's service for its next start.
+///
+/// An underrun stops the DMA without closing the back-end, so playback may
+/// find its serializer in the middle of a frame.  The stream has no frame
+/// marker: the DMA lines up with the slots only on a fresh serializer, so
+/// restart it.  The codec takes its clock from the serializer, so mute it
+/// first (`quiesce`); ASoC unmutes it after the prepare.  The headset
+/// microphone has one slot per frame and keeps its clocks.
+fn prepare_jack_run(
+    playback: bool,
+    running: &AtomicFlag,
+    quiesce: impl FnOnce() -> Result<()>,
+    stop: impl FnOnce() -> Result<()>,
+    run: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if playback && running.load(Relaxed) {
+        quiesce()?;
+        stop()?;
+        running.store(false, Relaxed);
+    }
+    run()
+}
+
 /// Try powering serializer leaves directly before raising the fabric via `lpai`.
 ///
 /// The T8140 audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
@@ -977,8 +1003,15 @@ impl SndSocT8140AopData {
 
     /// pwrd starts the MCA1 clocks; the codec's PLL locks to them when ASoC
     /// unmutes it right after this.
-    fn jack_prepare(&self, playback: bool) -> Result<()> {
-        self.service_run(self.jack_service(playback))
+    fn jack_prepare(&self, playback: bool, quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
+        let svc = self.jack_service(playback);
+        prepare_jack_run(
+            playback,
+            &svc.running,
+            quiesce,
+            || self.service_set_power(svc, SPKR_POWER_STATE_PW0),
+            || self.service_run(svc),
+        )
     }
 
     fn jack_shutdown(&self, playback: bool) {
@@ -2418,6 +2451,28 @@ unsafe extern "C" fn dai_accept_bclk_ratio(_dai: *mut bindings::snd_soc_dai, _ra
     0
 }
 
+/// Mutes a back-end's codecs; `__soc_pcm_prepare` unmutes them right after the
+/// CPU DAI's prepare.
+///
+/// # Safety
+///
+/// `rtd` must be a live back-end runtime, in its prepare.
+unsafe fn mute_codecs(rtd: *mut bindings::snd_soc_pcm_runtime) -> Result<()> {
+    // SAFETY: by the caller's contract; the codec DAIs follow the CPU DAIs in `dais`.
+    unsafe {
+        let link = (*rtd).dai_link;
+        let cpus = (*link).num_cpus as usize;
+        for i in 0..(*link).num_codecs as usize {
+            to_result(bindings::snd_soc_dai_digital_mute(
+                *(*rtd).dais.add(cpus + i),
+                1,
+                bindings::SNDRV_PCM_STREAM_PLAYBACK as i32,
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// # Safety
 ///
 /// Called by ASoC with a live DAI of this driver's registered component
@@ -2446,7 +2501,9 @@ unsafe extern "C" fn cout_dai_prepare(
     // SAFETY: ASoC calls DAI ops with a DAI of our registered component.
     let data = unsafe { dai_data(dai) };
     // SAFETY: the substream is live for the duration of the op.
-    match data.jack_prepare(unsafe { substream_is_playback(substream) }) {
+    let playback = unsafe { substream_is_playback(substream) };
+    // SAFETY: the back-end runtime of this substream is live for the call.
+    match data.jack_prepare(playback, || unsafe { mute_codecs(substream_rtd(substream)) }) {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -3316,6 +3373,83 @@ mod tests {
         assert_eq!(f32_bits_of_q31(-(1 << 30)), 0xbf00_0000); // -0.5
         assert_eq!(f32_bits_of_q31(1), 0x3000_0000); // 2^-31
         assert_eq!(f32_bits_of_q31(i32::MIN), 0xbf80_0000); // -1.0
+    }
+}
+
+#[kunit_tests(snd_soc_t8140_aop_audio_jack)]
+mod jack_tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    /// Prepares a jack direction whose service is `running` and returns the
+    /// result, the steps in order and whether it runs afterwards.
+    fn prepare(
+        playback: bool,
+        running: bool,
+        mute: Result<()>,
+        stop: Result<()>,
+    ) -> (Result<()>, KVec<&'static str>, bool) {
+        let steps = RefCell::new(KVec::new());
+        let step = |name| steps.borrow_mut().push(name, GFP_KERNEL).unwrap();
+        let state = AtomicFlag::new(running);
+        let ret = prepare_jack_run(
+            playback,
+            &state,
+            || {
+                step("mute");
+                mute
+            },
+            || {
+                step("pw0");
+                stop
+            },
+            || {
+                // As `service_run`: nothing to do for a service that runs.
+                if !state.xchg(true, Relaxed) {
+                    step("pwrd");
+                }
+                Ok(())
+            },
+        );
+        (ret, steps.into_inner(), state.load(Relaxed))
+    }
+
+    #[test]
+    fn a_first_prepare_only_starts_the_clocks() {
+        for playback in [true, false] {
+            let (ret, steps, running) = prepare(playback, false, Ok(()), Ok(()));
+            assert_eq!(ret, Ok(()));
+            assert_eq!(&steps[..], &["pwrd"]);
+            assert!(running);
+        }
+    }
+
+    #[test]
+    fn playback_after_an_underrun_starts_on_a_fresh_serializer() {
+        let (ret, steps, running) = prepare(true, true, Ok(()), Ok(()));
+        assert_eq!(ret, Ok(()));
+        assert_eq!(&steps[..], &["mute", "pw0", "pwrd"]);
+        assert!(running);
+    }
+
+    #[test]
+    fn the_headset_microphone_keeps_its_clocks() {
+        let (ret, steps, running) = prepare(false, true, Ok(()), Ok(()));
+        assert_eq!(ret, Ok(()));
+        assert!(steps.is_empty());
+        assert!(running);
+    }
+
+    #[test]
+    fn a_failed_restart_is_tried_again_by_the_next_prepare() {
+        let (ret, steps, running) = prepare(true, true, Err(EIO), Ok(()));
+        assert_eq!(ret, Err(EIO));
+        assert_eq!(&steps[..], &["mute"]);
+        assert!(running);
+        let (ret, steps, running) = prepare(true, true, Ok(()), Err(EIO));
+        assert_eq!(ret, Err(EIO));
+        assert_eq!(&steps[..], &["mute", "pw0"]);
+        assert!(running);
     }
 }
 
