@@ -860,9 +860,18 @@ const RENDER_DATA_MASTERS: usize = 2;
 struct Blamed {
     owner: crate::m3::m3_submit::Owner,
     stamps: [u32; 2],
-    /// The stopped compute command's queue ordinal: the drain waits for this command only. The
-    /// packet's later commands were not stopped and retire (failed) through the normal path.
-    stopped: Option<u64>,
+    /// What the drain waits for. Doomed work behind it was not stopped and retires (failed)
+    /// through the normal path.
+    stopped: Draining,
+}
+
+/// The stopped command that has to leave its queue before a recovery is over.
+#[derive(Clone, Copy)]
+enum Draining {
+    /// The index of the stopped render in `State::rendering`.
+    Render(usize),
+    /// The queue ordinal of the stopped compute command.
+    Compute(u64),
 }
 
 /// Outcome of a failed command publication before the firmware sees the work.
@@ -2049,11 +2058,12 @@ impl Runtime {
                     self.reserve_kept(state, &packet)?;
                 }
                 for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
-                let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
+                let index = render_index.ok_or(EIO)?;
+                let flight = state.rendering.get(index).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
                          stamps: [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()],
-                         stopped: None }
+                         stopped: Draining::Render(index) }
             }
             Stopped::Compute(stamp) => {
                 let flights = state.inflight.iter().map(|f| (f.stamp.raw(), f.ordinal));
@@ -2067,7 +2077,7 @@ impl Runtime {
                 }
                 latch_guilty(&packet, error);
                 Blamed { owner: packet.owner, stamps: [stamp, state.queue_stamp()],
-                         stopped: Some(stopped) }
+                         stopped: Draining::Compute(stopped) }
             }
         };
         Ok(blamed)
@@ -2109,27 +2119,26 @@ impl Runtime {
         }
     }
 
-    /// Whether the stopped work has left its queue: the render pair, or the compute command at
-    /// `stopped` (its packet's later commands run normally and are failed as they retire).
-    fn doomed_retired(&self, state: &mut State, stopped: Option<u64>) -> Result<bool> {
-        let mut doomed_render = false;
-        for flight in state.rendering.iter().filter(|flight| flight.doomed.is_some()) {
-            doomed_render = true;
-            if !state.root.render_retired(TILER, flight.tiler_target)? {
-                return Ok(false);
-            }
-            if let FragmentFlight::Published(target) = flight.fragment {
-                if !state.root.render_retired(FRAGMENT, target)? {
-                    return Ok(false);
+    /// Whether the stopped work has left its queue. The render behind a stopped one may still be
+    /// tiling: that can take longer than the drain, or wait for a growth reply that only the
+    /// service sends.
+    fn doomed_retired(&self, state: &mut State, stopped: Draining) -> Result<bool> {
+        match stopped {
+            Draining::Render(index) => {
+                let mut left = [[true; 2]; RENDER_DATA_MASTERS];
+                for (left, flight) in left.iter_mut().zip(state.rendering.iter()) {
+                    left[TILER] = state.root.render_retired(TILER, flight.tiler_target)?;
+                    if let FragmentFlight::Published(target) = flight.fragment {
+                        left[FRAGMENT] = state.root.render_retired(FRAGMENT, target)?;
+                    }
                 }
+                Ok(g14_v27_2_abi::stopped_render_left(&left, index))
+            }
+            Draining::Compute(ordinal) => {
+                self.advance(state)?;
+                Ok(state.retired_total >= ordinal)
             }
         }
-        if doomed_render { return Ok(true); }
-        let Some(ordinal) = stopped.or_else(||
-            state.inflight.iter().rev().find(|f| f.doomed.is_some()).map(|f| f.ordinal))
-            else { return Ok(true); };
-        self.advance(state)?;
-        Ok(state.retired_total >= ordinal)
     }
 
     /// Waits up to `ms` for the firmware's next recovery phase: 1 before the host answered,

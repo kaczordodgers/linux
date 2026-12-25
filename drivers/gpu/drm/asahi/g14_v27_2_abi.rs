@@ -209,6 +209,13 @@ pub(crate) fn stopped_compute(
     flights.into_iter().position(|(s, ordinal)| s == stamp && ordinal > retired)
 }
 
+/// Whether the render that a recovery stopped has left its queues. `left` says for each render in
+/// flight whether its [tiler, fragment] did; what never reached the firmware counts as left. The
+/// other render was not stopped, so its tiler may still run.
+pub(crate) fn stopped_render_left(left: &[[bool; 2]], stopped: usize) -> bool {
+    left.get(stopped).is_none_or(|&[tiler, fragment]| tiler && fragment)
+}
+
 /// What the host does when a command ran past the driver's command timeout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TimeoutAction {
@@ -2580,6 +2587,19 @@ mod tests {
         let mut a = Attribution::default();
         a.add(0x7, 0x7900, None, unretired);
         assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn a_recovery_does_not_wait_for_the_render_it_did_not_stop() {
+        // The first render's fragment was stopped and left. The next render's tiler still runs,
+        // and its fragment is not published yet.
+        assert!(stopped_render_left(&[[true, true], [false, true]], 0));
+        // The next render's tiler was stopped and left, while the first fragment still runs.
+        assert!(stopped_render_left(&[[true, false], [true, true]], 1));
+        // The stopped render itself is waited for, whatever the other one did.
+        assert!(!stopped_render_left(&[[true, false], [true, true]], 0));
+        assert!(!stopped_render_left(&[[false, true], [true, true]], 0));
+        assert!(!stopped_render_left(&[[true, true], [false, true]], 1));
     }
 
     #[test]
