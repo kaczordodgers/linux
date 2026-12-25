@@ -14379,6 +14379,7 @@ static void dcp_s2r_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline, con
 	unsigned int i;
 	int busy;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_ext_dptx_settle, dcp, deadline, when);
 	for (;;) {
 		apple_rtkit_poll(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
@@ -14482,6 +14483,8 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
 		dcp_enable_typec_work(dcp);
+		/* The withdrawal above took the link: HPD stays high, so no edge connects it. */
+		dcp_fixed_hdmi_reconnect(dcp, false);
 		dcp_fabric_hdmi_converter_idle(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
 		dev_err(dcp->dev, "display updates still pending, refusing sleep\n");

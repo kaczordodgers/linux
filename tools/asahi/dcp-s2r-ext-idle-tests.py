@@ -92,6 +92,7 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define IS_ERR_OR_NULL(p) ((p) == NULL || (uintptr_t)(p) >= (uintptr_t)-4095)
 #define msecs_to_jiffies(ms) (ms)
 

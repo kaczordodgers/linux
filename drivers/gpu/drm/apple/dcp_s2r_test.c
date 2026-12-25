@@ -45,6 +45,8 @@ struct dcp_s2r_test_ctx {
 	bool find_darts_missing_dcp;
 	bool withdraw_saw_hpd_done;
 	bool withdraw_saw_crtc_off;
+	int hdmi_hpd;
+	unsigned int connect_calls;
 };
 
 static struct dcp_s2r_test_ctx *dcp_s2r_test_current(struct kunit **out_test)
@@ -1075,6 +1077,86 @@ static void dcp_s2r_test_unused_work(struct work_struct *work)
 {
 }
 
+static void dcp_s2r_test_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline,
+					 const char *when)
+{
+}
+
+static int dcp_s2r_test_hdmi_hpd(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	return ctx->hdmi_hpd;
+}
+
+static int dcp_s2r_test_dptx_connect(struct apple_dcp *dcp, u32 port)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	KUNIT_EXPECT_EQ(test, port, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_work_enabled);
+	ctx->connect_calls++;
+	return 0;
+}
+
+/*
+ * A deep sleep refused because the IOMFB queue does not settle has withdrawn the
+ * display already, and no resume follows. Type-C has its reconnect work; the fixed
+ * HDMI output must be connected here, its HPD never having moved.
+ */
+static void dcp_s2r_ext_refused_queue_reconnects_hdmi(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct delayed_work *dworks[] = {
+		&dcp->typec_reconnect_wq, &dcp->placeholder_edid_wq,
+		&dcp->typec_relink_wq, &dcp->typec_dropped_wq, &dcp->announce_wq,
+		&dcp->external_stop_retry_wq, &dcp->hdmi_settle_wq,
+		&dcp->hdmi_recheck_wq, &dcp->link_recovery_wq,
+		&dcp->hotplug_retrain_retry_wq, &dcp->hybrid_wq, &dcp->peer_recall_wq,
+		&dcp->hdmi_converter_off_wq, &dcp->swap_watchdog_wq,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(dworks); i++)
+		INIT_DELAYED_WORK(dworks[i], dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->external_stop_work, dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->tb_event_work, dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->t8132_port_work, dcp_s2r_test_unused_work);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->tb_event_lock);
+	iomfb_queue_init(dcp);
+	spin_lock_init(&dcp->relink_lock);
+	spin_lock_init(&dcp->metadata.lock);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->hdmi_hpd = (struct gpio_desc *)1;
+	dcp->s2r_pmc_off = true;
+	/* The queue refuses at once instead of after its 500 ms. */
+	dcp->iomfb.stopped = true;
+	ctx->hdmi_hpd = 1;
+
+	kunit_activate_static_stub(test, dcp_s2r_ext_dptx_settle,
+				   dcp_s2r_test_ext_dptx_settle);
+	kunit_activate_static_stub(test, dcp_fixed_hdmi_hpd_level, dcp_s2r_test_hdmi_hpd);
+	kunit_activate_static_stub(test, dcp_dptx_connect, dcp_s2r_test_dptx_connect);
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+
+	/* Unplugged meanwhile: nothing to connect. */
+	ctx->hdmi_hpd = 0;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_ext_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->connect_calls, 1U);
+}
+
 /*
  * dcp_platform_remove() must unregister s2r_pm_nb (and hib_nb + cancel
  * hib_restore_work) before tearing down works or device state, and the
@@ -1641,6 +1723,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_crashed_no_wait),
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
+	KUNIT_CASE(dcp_s2r_ext_refused_queue_reconnects_hdmi),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
