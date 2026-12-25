@@ -93,9 +93,9 @@ impl StampSlot {
     }
     fn push(&self) { self.issued.fetch_add(1, Ordering::SeqCst); }
     fn rollback(&self) { self.issued.fetch_sub(1, Ordering::SeqCst); }
-    fn retire_hardirq_with_feed(&self, stamp: u64, _ts: u64, mut feed: impl FnMut(u64, u64)) -> u32 {
+    fn retire_hardirq_with_feed(&self, stamp: u64, _ts: u64, mut feed: impl FnMut(u64, u64, bool)) -> u32 {
         let old = self.retired.swap(stamp, Ordering::SeqCst);
-        for _ in old..stamp { feed(0, 1); }
+        for _ in old..stamp { feed(0, 1, true); }
         (stamp - old) as u32
     }
 }
@@ -162,7 +162,7 @@ use v27_2_rt::{Tier3HwWaits, Tier3Runtime, Tier3Submit, COMP_EVENT_SLOTS, COMP_Q
 
 struct SlotEntry { slot: Arc<StampSlot>, asid: u32 }
 struct Feed;
-impl Feed { fn note(&self, _: u32, _: u64, _: u64, _: u64) {} }
+impl Feed { fn note_pass(&self, _: u32, _: u64, _: u64, _: u64, _: bool) {} }
 struct Progress;
 impl Progress { fn notify(&self) {} }
 
