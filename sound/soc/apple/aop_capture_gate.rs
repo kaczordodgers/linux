@@ -69,15 +69,23 @@ impl CaptureGate {
         }
     }
 
-    /// Admission with the bridge call `set`; `stop` confirms the firmware
-    /// stop that an earlier release could not.  `Err` carries the refusal.
+    /// Admission with the bridge call `set`; `stop` ends an earlier run of
+    /// the firmware, or confirms the stop that an earlier release could not.
+    /// `Err` carries the refusal.
     fn admit_by(
         &self,
         stop: impl FnOnce() -> bool,
         set: impl Fn(bool) -> i32,
     ) -> core::result::Result<(), i32> {
+        // Prepared again without a close, after an overrun for one: the DMA has
+        // stopped and the firmware has not.  End that run, so that the next
+        // START queues a new one behind the DMA.
         if self.admitted.load(Acquire) {
-            return Ok(());
+            if stop() {
+                return Ok(());
+            }
+            self.admitted.store(false, Release);
+            return Err(EBUSY.to_errno());
         }
         // A failed stop kept the indicator.  It stays until the firmware has
         // stopped; the display may have gone and come back since, so then
@@ -118,8 +126,9 @@ impl CaptureGate {
     /// Sleeps until the display has presented the indicator.  An absent
     /// display refuses with EPERM, a display that did not present in time
     /// with EBUSY.  `stop` stops the firmware's stream, returning whether it
-    /// confirmed: it runs only while an unconfirmed stop keeps the indicator,
-    /// and a failure refuses with EBUSY and keeps it.
+    /// confirmed: it runs only for a stream that is admitted already and while
+    /// an unconfirmed stop keeps the indicator, and a failure refuses with
+    /// EBUSY and keeps it.
     pub(crate) fn admit(&self, dev: &device::Device, stop: impl FnOnce() -> bool) -> Result<()> {
         // SAFETY: `dev` is the live AOP audio device; the bridge may sleep,
         // which every caller allows.
@@ -279,6 +288,39 @@ mod capture_gate_tests {
         assert_eq!(g.release_by(true, |on| b.set(on)), Ok(()));
         assert_eq!(g.admit_by(stop, |on| b.set(on)), Ok(()));
         assert!(!asked.get());
+        assert_eq!(&b.calls()[..], &[true, false, true]);
+    }
+
+    #[test]
+    fn a_new_prepare_stops_the_earlier_run_and_keeps_the_admission() {
+        let g = gate();
+        let b = Bridge::new(&[0, 0]);
+        let stops = core::cell::Cell::new(0);
+        let stop = || {
+            stops.set(stops.get() + 1);
+            true
+        };
+        assert_eq!(g.admit_by(stop, |on| b.set(on)), Ok(()));
+        assert_eq!(stops.get(), 0);
+        // An overrun stopped the DMA without a close, and the firmware still
+        // produces: the next START needs a producer that starts after the DMA.
+        assert_eq!(g.admit_by(stop, |on| b.set(on)), Ok(()));
+        assert_eq!(stops.get(), 1);
+        assert!(g.admitted());
+        assert_eq!(&b.calls()[..], &[true]);
+    }
+
+    #[test]
+    fn a_run_that_does_not_stop_refuses_the_next_start() {
+        let g = gate();
+        let b = Bridge::new(&[0, 0, 0]);
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(|| false, |on| b.set(on)), Err(EBUSY.to_errno()));
+        assert!(!g.admitted());
+        // The firmware may still listen: the indicator stays until it stops.
+        assert_eq!(&b.calls()[..], &[true]);
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
+        assert!(g.admitted());
         assert_eq!(&b.calls()[..], &[true, false, true]);
     }
 

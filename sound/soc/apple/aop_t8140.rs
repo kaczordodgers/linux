@@ -1660,12 +1660,15 @@ unsafe extern "C" fn hpai_pcm_trigger(
 
 /// The trigger stops the DMA asynchronously: wait for the channel to stop
 /// and for its completion callbacks to finish before ALSA reuses or frees
-/// the buffer.
+/// the buffer.  A queued firmware start finishes first, so that prepare
+/// sees whether the array runs.
 ///
 /// # Safety
 ///
 /// Called by ALSA with a live substream of this card's PCM.
 unsafe extern "C" fn hpai_pcm_sync_stop(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
+    unsafe { pcm_data(substream) }.flush_hpai_start();
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) }
