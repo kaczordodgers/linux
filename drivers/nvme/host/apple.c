@@ -2678,9 +2678,10 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 	 * completion queue before applying the non-live fast-fail rule so a lost
 	 * interrupt cannot turn a completed initialization command into a reset.
 	 */
-	if (!apple_rtkit_is_crashed(anv->rtk) && !(csts & NVME_CSTS_CFS)) {
+	if (!apple_nvme_shn_crashed(anv) && !(csts & NVME_CSTS_CFS)) {
 		apple_nvme_handle_cq(q, false);
-		if (blk_mq_request_completed(req)) {
+		/* The poll can end the request here, which leaves it idle. */
+		if (blk_mq_rq_state(req) != MQ_RQ_IN_FLIGHT) {
 			dev_warn(anv->dev,
 				 "I/O %d(aq:%d) timeout in state %d: completion polled\n",
 				 req->tag, q->is_adminq, state);

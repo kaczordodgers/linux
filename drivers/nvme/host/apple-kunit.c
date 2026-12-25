@@ -162,6 +162,13 @@ static void apple_nvme_test_add_set(struct kunit *test,
 	set->numa_node = NUMA_NO_NODE;
 	set->cmd_size = sizeof(struct apple_nvme_iod);
 	set->driver_data = q;
+	if (!q->is_adminq) {
+		/* As in apple_nvme_alloc_tagsets(): it decides where requests end. */
+		set->ops = &apple_nvme_mq_ops;
+		set->nr_hw_queues = 2;
+		set->nr_maps = HCTX_MAX_TYPES;
+		set->flags = BLK_MQ_F_TAG_HCTX_SHARED;
+	}
 	KUNIT_ASSERT_EQ(test, blk_mq_alloc_tag_set(set), 0);
 	ret = kunit_add_action_or_reset(test, apple_nvme_test_free_set, set);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -396,6 +403,68 @@ static void apple_nvme_test_second_cqe_ignored(struct kunit *test)
 
 	apple_nvme_reap_and_cancel(anv, true);
 	KUNIT_EXPECT_EQ(test, ctx->ended, ta);
+}
+
+static int apple_nvme_test_no_disable(struct apple_nvme *anv, bool shutdown)
+{
+	return 0;
+}
+
+static bool apple_nvme_test_not_crashed(struct apple_nvme *anv)
+{
+	return false;
+}
+
+static void apple_nvme_test_no_work(struct work_struct *work)
+{
+}
+
+/*
+ * A completion whose interrupt was lost is reaped by the timeout handler. The
+ * request has ended by then, so the controller must be left running.
+ */
+static void apple_nvme_test_timeout_polls_lost_cqe(struct kunit *test)
+{
+	static const struct apple_nvme_hw *const hws[] = {
+		&apple_nvme_t8103_hw,
+		&apple_nvme_t6050_hw,
+	};
+
+	kunit_activate_static_stub(test, apple_nvme_shn_crashed, apple_nvme_test_not_crashed);
+	kunit_activate_static_stub(test, apple_nvme_disable, apple_nvme_test_no_disable);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hws); i++) {
+		struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test, hws[i]);
+		struct apple_nvme *anv = ctx->anv;
+		enum blk_eh_timer_return ret;
+		struct request *req;
+		unsigned long tag;
+
+		anv->mmio_nvme = anv->mmio_nvmmu;
+		spin_lock_init(&anv->ctrl.lock);
+		init_waitqueue_head(&anv->ctrl.state_wq);
+		INIT_WORK(&anv->ctrl.reset_work, apple_nvme_test_no_work);
+		INIT_WORK(&anv->recovery_work, apple_nvme_test_no_work);
+		WRITE_ONCE(anv->ctrl.state, NVME_CTRL_LIVE);
+		WRITE_ONCE(anv->ioq.enabled, true);
+
+		/* The submitting CPU runs the handler: the request ends at once. */
+		migrate_disable();
+		req = apple_nvme_test_start(test, ctx);
+		tag = BIT(req->tag);
+		apple_nvme_test_post(&anv->ioq, req);
+		anv->quarantined = false;
+		ret = apple_nvme_timeout(req);
+		anv->quarantined = true;
+		migrate_enable();
+
+		KUNIT_EXPECT_EQ(test, ctx->ended, tag);
+		KUNIT_EXPECT_EQ(test, ret, BLK_EH_DONE);
+		KUNIT_EXPECT_EQ(test, nvme_ctrl_state(&anv->ctrl), NVME_CTRL_LIVE);
+		KUNIT_EXPECT_EQ(test, anv->recovery_flags, 0UL);
+		flush_work(&anv->ctrl.reset_work);
+		flush_work(&anv->recovery_work);
+	}
 }
 
 /*
@@ -1877,6 +1946,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_final_poll_fenced),
 	KUNIT_CASE(apple_nvme_test_no_stop_keeps_in_flight),
 	KUNIT_CASE(apple_nvme_test_second_cqe_ignored),
+	KUNIT_CASE(apple_nvme_test_timeout_polls_lost_cqe),
 	KUNIT_CASE(apple_nvme_test_bad_sgl_prp_cleanup),
 	KUNIT_CASE(apple_nvme_test_poll_lockless_peek),
 	KUNIT_CASE(apple_nvme_test_irq_polled_idle_skips_late_wait),
