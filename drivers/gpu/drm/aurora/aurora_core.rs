@@ -17777,6 +17777,78 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_non_wide_rt_render_pool_reclaim() {
+        use queue::{
+            g17p_holds_render_plan_pool, g17p_pool_pressure_vacate, g17p_pool_window,
+            g17p_render_pool_pressure_pick, g17p_render_vacate_restores_base,
+            g17p_wide_render_pools, SksmPoolLayout,
+        };
+        use target::VaArena;
+
+        let t6040 = ok!(chip::lookup_by_id(0x6040));
+        let t8132 = ok!(chip::lookup_by_id(0x8132));
+        let t8140 = ok!(chip::lookup_by_id(0x8140));
+        let wide_t6040 = g17p_wide_render_pools(t6040, 2);
+        eqs!(
+            wide_t6040 => false,
+            g17p_wide_render_pools(t8132, 1) => false,
+            g17p_wide_render_pools(t8140, 1) => false
+        );
+
+        /* 20-core M4 Pro (T6040, 2 clusters) RT render pool exceeds the 44-block fixed pool
+         * and lives in the 960 MiB G17P_POOL_WINDOW: 5 pools fill the window (2 low + 3 high)
+         * and the 6th placement hits ENOSPC unless an idle open RT render pool is vacated. */
+        let blocks = ok!(rt::g17p_render_blocks(20, 2, [700, 700], 1));
+        checks!(blocks > rt::G17P_RENDER_BLOCKS);
+        let pool_bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
+        let pg = chip::PAGE_SIZE as u64;
+        let [lo, hi] = g17p_pool_window(t6040, 2);
+        let (mut a, mut b) = (VaArena::new(lo.start, lo.end), VaArena::new(hi.start, hi.end));
+        let alloc = |a: &mut VaArena, b: &mut VaArena| -> Option<u64> {
+            a.try_alloc(pool_bytes, pg).ok().flatten()
+                .or_else(|| b.try_alloc(pool_bytes, pg).ok().flatten())
+        };
+        let free = |a: &mut VaArena, b: &mut VaArena, va: u64| {
+            if a.contains(va) { a.free(va); } else { b.free(va); }
+        };
+
+        let mut owners = [(0u64, 0u64); 5];
+        for (i, slot) in owners.iter_mut().enumerate() {
+            let va = ok!(alloc(&mut a, &mut b).ok_or(ENOSPC));
+            *slot = ((i as u64 + 1) * 10, va);
+        }
+        eqs!(alloc(&mut a, &mut b) => None);
+
+        /* Non-wide G17P graphs with a grown RT plan_pool must be tracked and vacatable. */
+        checks!(
+            g17p_holds_render_plan_pool(false, true),
+            !g17p_holds_render_plan_pool(false, false),
+            !g17p_holds_render_plan_pool(true, true),
+            g17p_render_vacate_restores_base(false, true),
+            !g17p_render_vacate_restores_base(false, false),
+            !g17p_render_vacate_restores_base(true, true)
+        );
+
+        /* Pressure vacate tries idle compute pools first and skips render vacate when one freed. */
+        let mut render_called = false;
+        let comp_freed = g17p_pool_pressure_vacate(|| 2, || { render_called = true; 1 });
+        eqs!(comp_freed => 2, render_called => false);
+
+        /* When no compute pool is idle, pressure vacate reclaims the LRU RT render pool so the
+         * 6th placement succeeds. */
+        let freed = g17p_pool_pressure_vacate(
+            || 0,
+            || {
+                let Some(lru_va) = g17p_render_pool_pressure_pick(owners) else { return 0; };
+                free(&mut a, &mut b, lru_va);
+                1
+            },
+        );
+        eqs!(freed => 1);
+        checks!(alloc(&mut a, &mut b).is_some());
+    }
+
+    #[test]
     fn test_g17p_render_pool_reinstall_and_settle() {
         use queue::{
             compute_quarantine_pool_settled, encode_g17p_reinstall_ctrl, freelist_counters_match,

@@ -5925,8 +5925,7 @@ pub(crate) struct Firmware {
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
     g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
-    /// Open queues holding a wide G17P render pool (T6041,
-    /// `queue::vacate_open_g17p_render_pools`).
+    /// Open queues holding a grown G17P render pool (`queue::vacate_open_g17p_render_pools`).
     #[pin]
     g17p_render_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     /// Open G17P queues, whose idle render graph or compute QID another client may park
@@ -13529,12 +13528,12 @@ impl Firmware {
         }
     }
 
-    /// Counts a wide render pool installed for an open client (debugfs `cached_pool`).
+    /// Counts a grown G17P render pool installed for an open client (debugfs `cached_pool`).
     pub(crate) fn note_render_pool_installed(&self) {
         self.pool.inner.lock().stats.render_pool_installed += 1;
     }
 
-    /// Counts wide render pools given back by the idle pass or under VA pressure (debugfs
+    /// Counts grown G17P render pools given back by the idle pass or under VA pressure (debugfs
     /// `cached_pool`).
     pub(crate) fn note_render_pools_vacated(&self, n: usize, idle: bool) {
         let mut pool = self.pool.inner.lock();
