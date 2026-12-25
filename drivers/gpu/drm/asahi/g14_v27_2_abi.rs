@@ -107,6 +107,57 @@ impl GrowRequest {
     }
 }
 
+/// Event 7: the firmware stopped one command, by its compute watchdog for example, and holds only
+/// that command's queue until the host answers. No recovery round opens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ChannelError {
+    /// 1: the compute watchdog killed the command.
+    pub(crate) error: u32,
+    /// 0 tiler, 1 fragment, 2 compute.
+    pub(crate) dm: u32,
+    pub(crate) slot: u32,
+    /// The completion stamp value of the command.
+    pub(crate) stamp: u32,
+}
+
+impl ChannelError {
+    pub(crate) fn decode([error, dm, slot, stamp]: [u32; 4]) -> Self {
+        Self { error, dm, slot, stamp }
+    }
+
+    /// The tracked work the error names, and its index for a render. `renders` yields the
+    /// [tiler, fragment] completion stamps of each render in flight, None for a fragment that is
+    /// not in its queue yet; `compute(stamp)` says whether an unretired compute command carries
+    /// that stamp. None if the host tracks no such command.
+    pub(crate) fn stopped(
+        self,
+        renders: impl IntoIterator<Item = [Option<u32>; 2]>,
+        compute: impl Fn(u32) -> bool,
+    ) -> Option<(Stopped, Option<usize>)> {
+        match self.dm {
+            0 | 1 => renders.into_iter()
+                .position(|stamps| stamps[self.dm as usize] == Some(self.stamp))
+                .map(|index| (Stopped::Render, Some(index))),
+            2 if compute(self.stamp) => Some((Stopped::Compute(self.stamp), None)),
+            _ => None,
+        }
+    }
+
+    /// The DeviceControl record that lets the queue at `queue` go on.
+    pub(crate) fn reply(self, queue: u64) -> [u32; 16] {
+        const RECOVER_CHANNEL: u32 = 9;
+        let mut record = [0; 16];
+        record[..5].copy_from_slice(&[
+            RECOVER_CHANNEL,
+            self.dm,
+            queue as u32,
+            (queue >> 32) as u32,
+            self.stamp,
+        ]);
+        record
+    }
+}
+
 /// Control-object recovery words (the recovery block G16 and M3 answer in their FirmwareData):
 /// the u64 recovery generation, which growth requests also carry; 0x10 on, the recovery phase
 /// (firmware 1 -> host 2 -> firmware 3 -> host 0); the snapshot of the work the firmware
@@ -350,7 +401,7 @@ pub(crate) enum EventKind {
     Timeout,
     /// 6: a buffer growth request.
     Grow,
-    /// 7: the firmware rejected a channel record.
+    /// 7: the firmware stopped one command ([`ChannelError`]).
     ChannelError,
     /// Anything else (stage flags, statistics): nothing for the host to answer.
     Notification,
@@ -396,6 +447,17 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9cc, 800),
     (0xe28, 3),
 ];
+
+/// [`GLOBALS_PROGRESS`] for the GPU family. G13 firmware counts the compute watchdog words 0x9c8
+/// and 0x9cc in 1 ms ticks: 750 there kills a valid compute command after 0.75 s. Measured with
+/// the same firmware in `drm/aurora` (`populate_v27_2_globals`).
+pub(crate) fn globals_progress(g13: bool) -> [(usize, u32); GLOBALS_PROGRESS.len()] {
+    GLOBALS_PROGRESS.map(|(at, value)| match at {
+        0x9c8 if g13 => (at, 2500),
+        0x9cc if g13 => (at, 3000),
+        _ => (at, value),
+    })
+}
 
 /// Size of the 27.2 Globals object.
 pub(crate) const GLOBALS_BYTES: usize = 0xe48;
@@ -2583,6 +2645,28 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_error_names_one_command_and_frees_its_queue() {
+        // The compute watchdog killed the second of three commands.
+        let error = ChannelError::decode([1, 2, 0, 0x7a00]);
+        let flights = [(0x7900u32, 1u64), (0x7a00, 2), (0x7b00, 3)];
+        let compute = |stamp| stopped_compute(flights, 1, stamp).is_some();
+        assert_eq!(error.stopped([], compute), Some((Stopped::Compute(0x7a00), None)));
+        assert_eq!(error.reply(0xffff_ffa0_0038_0000)[..6],
+                   [9, 2, 0x0038_0000, 0xffff_ffa0, 0x7a00, 0]);
+        // A render is found by the stamp of the stage that failed, not by the other one.
+        let renders = [[Some(0x100), Some(0x500)], [Some(0x200), None]];
+        let named = |dm, stamp| ChannelError::decode([0, dm, 0, stamp]).stopped(renders, compute);
+        assert_eq!(named(0, 0x200), Some((Stopped::Render, Some(1))));
+        assert_eq!(named(1, 0x500), Some((Stopped::Render, Some(0))));
+        assert_eq!(named(1, 0x200), None);
+        // The second render's fragment is not published: the firmware can't have stopped it.
+        assert_eq!(named(1, 0x600), None);
+        // A retired command and an unknown queue are nobody's.
+        assert_eq!(named(2, 0x7900), None);
+        assert_eq!(named(3, 0x7a00), None);
+    }
+
+    #[test]
     fn compute_rechecks_follow_the_commands_run_time() {
         // Bounded below for short commands and above for long ones.
         assert_eq!(compute_recheck_ns(-1), 50_000);
@@ -2655,6 +2739,19 @@ mod tests {
         assert_eq!(soft, 750);
         assert_eq!(kill, 800);
         assert!(soft < kill);
+    }
+
+    #[test]
+    fn compute_watchdogs_allow_long_commands_on_both_families() {
+        // The firmware's tick is 1 ms on G13 and about 4 ms on G14.
+        for (g13, tick_ms) in [(true, 1), (false, 4)] {
+            let words = globals_progress(g13);
+            let ms = |at| words.iter().find(|&&(o, _)| o == at).unwrap().1 * tick_ms;
+            // A 1.5 s command may finish, and the host's 5 s command timeout stays the last resort.
+            assert!(ms(0x9c8) > 1500);
+            assert!(ms(0x9c8) < ms(0x9cc) && ms(0x9cc) < 5000);
+        }
+        assert_eq!(globals_progress(false), GLOBALS_PROGRESS);
     }
 
     #[test]

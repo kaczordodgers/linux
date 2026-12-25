@@ -10,7 +10,7 @@
 
 use super::*;
 use kernel::device;
-use crate::g14_v27_2_abi::{self, EventKind, GrowRequest, QueueError};
+use crate::g14_v27_2_abi::{self, ChannelError, EventKind, GrowRequest, QueueError};
 use crate::g17::fw::m5::initdata as abi;
 use crate::hw::RegisterBaseV27_2;
 use crate::m3::m3_init_26 as directory26;
@@ -642,7 +642,7 @@ pub(crate) enum FirmwareEvent {
     /// attributed the stop to, -1 for none.
     Timeout { slot: i32 },
     Grow(GrowRequest),
-    ChannelError,
+    ChannelError(ChannelError),
     Notification,
 }
 
@@ -653,8 +653,7 @@ pub(crate) struct ControlReply<'a> {
 }
 
 impl ControlReply<'_> {
-    pub(crate) fn grow(self, request: GrowRequest, granted: bool) -> Result {
-        let record = request.reply(granted);
+    pub(crate) fn send(self, record: [u32; 16]) -> Result {
         let at = self.cursor as usize * core::mem::size_of_val(&record);
         for (index, word) in record.into_iter().enumerate() {
             self.ring.shared_index(at + index * 4)?.store(word, Ordering::Relaxed);
@@ -1205,7 +1204,9 @@ impl RootV27_2 {
             EventKind::Timeout => FirmwareEvent::Timeout {
                 slot: word(g14_v27_2_abi::TIMEOUT_SLOT_OFFSET)? as i32,
             },
-            EventKind::ChannelError => FirmwareEvent::ChannelError,
+            EventKind::ChannelError => FirmwareEvent::ChannelError(ChannelError::decode([
+                word(4)?, word(8)?, word(0x0c)?, word(0x10)?,
+            ])),
             EventKind::Notification => FirmwareEvent::Notification,
         };
         Ok(Some((read, kind, event)))
@@ -2025,7 +2026,7 @@ impl RootV27_2 {
             // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
             // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
             // A word without a known place in the family's Globals stays zero.
-            for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+            for (offset, value) in g14_v27_2_abi::globals_progress(g13) {
                 if let Some(offset) = layout.globals_at(offset) {
                     put32(data, offset, value);
                 }
