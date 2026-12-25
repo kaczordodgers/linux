@@ -60,6 +60,76 @@ pub(crate) fn needs_buffers(opcode: u8) -> bool {
     opcode != OP_QUERY_PROTECTED
 }
 
+/// Requests that come with bytes in the outbound buffer. The length of any
+/// other request says nothing about that buffer.
+fn has_payload(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_ROOT_WRITE | OP_SESSION_READ | OP_SESSION_WRITE | OP_SESSION_DELETE
+    )
+}
+
+/// The host's view of the outbound buffer, which the enclave fills by DMA.
+pub(crate) trait PayloadSlot {
+    /// Copies the start of the buffer out; `false` once the buffers are gone.
+    fn sample(&self, payload: &mut [u8]) -> bool;
+    /// Fills the first `len` bytes with the poison again.
+    fn repoison(&self, len: usize);
+    /// Waits before the next sample.
+    fn pause(&self);
+}
+
+/// Whether all of `payload` is there. A write names the checksum of its
+/// payload, which the poison alone can fit by chance. The others send a random
+/// record ID, which holds a word of poison only while a part of it is missing.
+fn payload_landed(req: &Request, payload: &[u8], poison: u8) -> bool {
+    match req.opcode {
+        OP_ROOT_WRITE | OP_SESSION_WRITE => {
+            payload.iter().any(|&b| b != poison)
+                && crc16_ccitt_false(payload) == expected_crc(&req.args)
+        }
+        _ => !payload
+            .chunks_exact(4)
+            .any(|word| word.iter().all(|&b| b == poison)),
+    }
+}
+
+/// Takes the payload of `req` from `slot` into `payload`, which has the length
+/// that the request names. Returns how often it had to wait for it, or `None`
+/// if the enclave wrote nothing.
+///
+/// The request is not ordered against the enclave's DMA (see
+/// [`crate::transfer::take_header`]), so the payload can be missing, or only
+/// partly there, when the request arrives. The buffer is poisoned again once
+/// it was looked at: the enclave waits for the answer to this request, and the
+/// next one must not take these bytes, such as another record's ID, for its
+/// own. A payload that still looks incomplete after `attempts` samples is left
+/// to the checks in [`service`].
+pub(crate) fn take_payload(
+    slot: &impl PayloadSlot,
+    req: &Request,
+    payload: &mut [u8],
+    poison: u8,
+    attempts: u32,
+) -> Option<u32> {
+    if payload.is_empty() || !has_payload(req.opcode) {
+        return Some(0);
+    }
+    let mut waits = 0;
+    loop {
+        if !slot.sample(payload) {
+            return None;
+        }
+        if payload_landed(req, payload, poison) || waits + 1 >= attempts {
+            break;
+        }
+        slot.pause();
+        waits += 1;
+    }
+    slot.repoison(payload.len());
+    payload.iter().any(|&b| b != poison).then_some(waits)
+}
+
 fn root_key(args: &[u8; 3]) -> Key {
     Key::root(ROOT_TYPE_BASE + (args[0] & 1))
 }
@@ -258,3 +328,177 @@ pub(crate) fn encode_xarm_reply(reply: &XarmReply) -> Message {
 }
 
 static_assert!(EP_XARM == 0x13);
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_xarm)]
+mod tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+
+    const POISON: u8 = 0x5a;
+    const ATTEMPTS: u32 = 8;
+    const LEN: usize = 32;
+
+    /// An outbound buffer that the enclave's DMA fills from the start, while
+    /// the host pauses between samples.
+    struct Dma {
+        buffer: RefCell<[u8; LEN]>,
+        incoming: Cell<[u8; LEN]>,
+        len: Cell<usize>,
+        landed: Cell<usize>,
+        per_pause: Cell<usize>,
+        gone: Cell<bool>,
+    }
+
+    impl Dma {
+        fn new() -> Dma {
+            Dma {
+                buffer: RefCell::new([POISON; LEN]),
+                incoming: Cell::new([0; LEN]),
+                len: Cell::new(0),
+                landed: Cell::new(0),
+                per_pause: Cell::new(0),
+                gone: Cell::new(false),
+            }
+        }
+
+        /// The enclave writes `bytes`: `now` of them are visible at once, and
+        /// `per_pause` more after each pause.
+        fn deliver(&self, bytes: &[u8], now: usize, per_pause: usize) {
+            let mut incoming = [0; LEN];
+            incoming[..bytes.len()].copy_from_slice(bytes);
+            self.incoming.set(incoming);
+            self.len.set(bytes.len());
+            self.landed.set(0);
+            self.per_pause.set(per_pause);
+            self.land(now);
+        }
+
+        fn land(&self, bytes: usize) {
+            let landed = core::cmp::min(self.landed.get() + bytes, self.len.get());
+            self.buffer.borrow_mut()[..landed].copy_from_slice(&self.incoming.get()[..landed]);
+            self.landed.set(landed);
+        }
+    }
+
+    impl PayloadSlot for Dma {
+        fn sample(&self, payload: &mut [u8]) -> bool {
+            payload.copy_from_slice(&self.buffer.borrow()[..payload.len()]);
+            !self.gone.get()
+        }
+
+        fn repoison(&self, len: usize) {
+            self.buffer.borrow_mut()[..len].fill(POISON);
+        }
+
+        fn pause(&self) {
+            self.land(self.per_pause.get());
+        }
+    }
+
+    fn request(opcode: u8, length: usize, crc: u16) -> Request {
+        let crc = crc.to_le_bytes();
+        Request {
+            tag: 1,
+            opcode,
+            length: length as u16,
+            args: [0, crc[0], crc[1]],
+        }
+    }
+
+    fn take(dma: &Dma, req: &Request, payload: &mut [u8]) -> Option<u32> {
+        take_payload(dma, req, payload, POISON, ATTEMPTS)
+    }
+
+    #[test]
+    fn a_late_record_id_is_not_the_last_ones() {
+        let dma = Dma::new();
+        let mut got = [0u8; 16];
+        for opcode in [OP_SESSION_READ, OP_SESSION_DELETE] {
+            let req = request(opcode, 16, 0);
+            dma.deliver(&[0x11; 16], 16, 0);
+            assert_eq!(take(&dma, &req, &mut got), Some(0));
+            assert_eq!(got, [0x11; 16]);
+
+            // The next request arrives before its record ID does.
+            dma.deliver(&[0x22; 16], 0, 16);
+            assert_eq!(take(&dma, &req, &mut got), Some(1));
+            assert_eq!(got, [0x22; 16]);
+        }
+    }
+
+    #[test]
+    fn a_torn_record_id_is_taken_whole() {
+        let dma = Dma::new();
+        let mut got = [0u8; 16];
+        dma.deliver(&[0x33; 16], 4, 4);
+        let req = request(OP_SESSION_READ, 16, 0);
+        assert_eq!(take(&dma, &req, &mut got), Some(3));
+        assert_eq!(got, [0x33; 16]);
+    }
+
+    #[test]
+    fn a_torn_write_is_taken_once_its_checksum_fits() {
+        let dma = Dma::new();
+        let mut value = [0x44u8; LEN];
+        // A value may hold the poison.
+        value[8..16].fill(POISON);
+        let mut got = [0u8; LEN];
+        for opcode in [OP_ROOT_WRITE, OP_SESSION_WRITE] {
+            let req = request(opcode, LEN, crc16_ccitt_false(&value));
+            dma.deliver(&value, 8, 12);
+            assert_eq!(take(&dma, &req, &mut got), Some(2));
+            assert_eq!(got, value);
+        }
+    }
+
+    #[test]
+    fn a_late_write_with_the_checksum_of_the_poison_is_waited_for() {
+        let dma = Dma::new();
+        // The generator polynomial, 0x11021, leaves the checksum as it is.
+        let mut value = [POISON; LEN];
+        value[8] ^= 0x01;
+        value[9] ^= 0x10;
+        value[10] ^= 0x21;
+        let crc = crc16_ccitt_false(&value);
+        assert_eq!(crc, crc16_ccitt_false(&[POISON; LEN]));
+        let mut got = [0u8; LEN];
+        for opcode in [OP_ROOT_WRITE, OP_SESSION_WRITE] {
+            dma.deliver(&value, 0, LEN);
+            assert_eq!(take(&dma, &request(opcode, LEN, crc), &mut got), Some(1));
+            assert_eq!(got, value);
+        }
+    }
+
+    #[test]
+    fn a_write_with_a_wrong_checksum_is_left_to_the_service() {
+        let dma = Dma::new();
+        let value = [0x55u8; LEN];
+        let mut got = [0u8; LEN];
+        let req = request(OP_SESSION_WRITE, LEN, !crc16_ccitt_false(&value));
+        dma.deliver(&value, LEN, 0);
+        assert_eq!(take(&dma, &req, &mut got), Some(ATTEMPTS - 1));
+        assert_eq!(got, value);
+    }
+
+    #[test]
+    fn a_payload_that_never_comes_is_refused() {
+        let dma = Dma::new();
+        let mut got = [0u8; 16];
+        let req = request(OP_SESSION_READ, 16, 0);
+        assert_eq!(take(&dma, &req, &mut got), None);
+
+        dma.deliver(&[0x66; 16], 16, 0);
+        dma.gone.set(true);
+        assert_eq!(take(&dma, &req, &mut got), None);
+    }
+
+    #[test]
+    fn a_request_without_a_payload_does_not_wait_for_one() {
+        let dma = Dma::new();
+        let mut got = [0u8; 16];
+        for opcode in [OP_ROOT_READ, OP_QUERY_PROTECTED, OP_GET_OS_UUID] {
+            assert_eq!(take(&dma, &request(opcode, 16, 0), &mut got), Some(0));
+        }
+    }
+}

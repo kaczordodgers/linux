@@ -2944,17 +2944,29 @@ impl SepData {
             return;
         }
 
-        if want > 0 && !self.ool_await_written(&self.ool_xarm, 0, want) {
+        let mut payload = KVec::new();
+        if payload.resize(want, 0u8, GFP_KERNEL).is_err() {
             self.fail_xarm(req.tag);
             return;
         }
-        let payload = match self.ool_read(&self.ool_xarm, 0, want) {
-            Ok(p) => p,
-            Err(_) => {
-                self.fail_xarm(req.tag);
-                return;
-            }
+        let Some(waits) = xarm::take_payload(
+            &XarmPayload(self),
+            req,
+            &mut payload,
+            OOL_POISON_OUTBOUND,
+            OOL_WRITE_POLL_ATTEMPTS,
+        ) else {
+            self.fail_xarm(req.tag);
+            return;
         };
+        if waits > 0 {
+            dev_info_ratelimited!(
+                self.dev,
+                "xART: the payload of a request (op 0x{:02x}) was late or wrong; looked {} times\n",
+                req.opcode,
+                waits + 1
+            );
+        }
 
         let mut staging = KVec::new();
         if staging.resize(OOL_SIZE_XARM, 0u8, GFP_KERNEL).is_err() {
@@ -4358,6 +4370,24 @@ impl ready::Bringup for SepData {
             diag::bringup_ended();
         }
         self.trusted_ready.notify_all();
+    }
+}
+
+/// The `xarm` outbound buffer, as [`xarm::take_payload`] samples it.
+struct XarmPayload<'a>(&'a SepData);
+
+impl xarm::PayloadSlot for XarmPayload<'_> {
+    fn sample(&self, payload: &mut [u8]) -> bool {
+        self.0.ool_peek(&self.0.ool_xarm, 0, payload)
+    }
+
+    fn repoison(&self, len: usize) {
+        self.0.ool_repoison(&self.0.ool_xarm, 0, len);
+    }
+
+    fn pause(&self) {
+        let poll = kernel::time::Delta::from_millis(i64::from(OOL_WRITE_POLL_MS));
+        kernel::time::delay::fsleep(poll);
     }
 }
 
