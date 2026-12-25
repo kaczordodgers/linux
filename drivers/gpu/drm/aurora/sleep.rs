@@ -253,6 +253,35 @@ impl FabricSnapshot {
     }
 }
 
+/// The PM callback in which a [`SleepStop::Prepare`] GPU stops its firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyStop {
+    Prepare,
+    SuspendLate,
+}
+
+/// Only a real wake restarts stopped firmware, so the stop waits until every device has gone
+/// through `.suspend`, where an early wake or a busy device ends most refused sleeps. The PMP has
+/// to acknowledge the end of the GPU's request before its own `.suspend_late`. Only a device link
+/// puts the GPU's callback first: without one, the stop stays in `.prepare`.
+pub(crate) const fn early_stop_callback(pmp_linked: bool) -> EarlyStop {
+    if pmp_linked {
+        EarlyStop::SuspendLate
+    } else {
+        EarlyStop::Prepare
+    }
+}
+
+/// Whether the GPU has its link to the PMP, from the result of making it. A PMP that has not bound
+/// yet defers the probe: going on would keep the early stop until the next boot.
+pub(crate) fn pmp_linked(link: Result) -> Result<bool> {
+    match link {
+        Ok(()) => Ok(true),
+        Err(e) if e == EPROBE_DEFER => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Per-device SGX SRAM snapshot for `SleepStop::Prepare` devices (e.g. T6030).
 pub(crate) struct SramSnapshot {
     words: KVVec<u64>,
@@ -484,6 +513,12 @@ impl StageAController {
         matches!(self.state, StageAState::Stopped { refused: false, .. })
     }
 
+    /// `.prepare` has drained the GPU for a deep sleep and its firmware was not stopped before.
+    #[inline]
+    pub(crate) const fn is_quiesced(&self) -> bool {
+        matches!(self.state, StageAState::Quiesced { .. })
+    }
+
     /// True while the current suspend cycle entered via automatic live-client Stage C.
     #[inline]
     pub(crate) const fn is_auto_live(&self) -> bool {
@@ -701,9 +736,8 @@ impl StageAController {
     }
 
     /// Called from `.complete` (or post-dark-wake completion) with stop and wake evidence.
-    /// When `stop_in_prepare` is true, firmware was already stopped in `.prepare()` before any
-    /// later device could abort suspend. It answers no restart until a real wake, so without one
-    /// it stays parked.
+    /// When `stop_in_prepare` is true, a stop ran before the last point where the sleep can be
+    /// refused. The firmware answers no restart until a real wake, so without one it stays parked.
     pub(crate) fn on_complete_for(
         &mut self,
         commit_ran: bool,

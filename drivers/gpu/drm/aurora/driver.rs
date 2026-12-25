@@ -273,6 +273,17 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 /// # Safety
 ///
 /// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_suspend_late(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    match unsafe { bound_fw(dev) } {
+        Some(fw) => kernel::error::from_result(|| fw.stage_a_suspend_late().map(|()| 0)),
+        None => 0,
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
 unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
     let hold_fw = unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_holds_genpd_noirq());
@@ -358,6 +369,7 @@ unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_i
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
+    suspend_late: Some(sleep_suspend_late),
     suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(sleep_resume_noirq),
     freeze: Some(sleep_freeze),
@@ -597,6 +609,12 @@ impl platform::Driver for AuroraPlatformDriver {
             let (spec, profile) = select_and_validate_fw(dev, spec)?;
             if let Some(display) = spec.classic.and_then(|layout| layout.display_compatible) {
                 crate::shim::display_prepare(raw_dev, display.as_ptr())?;
+            }
+            /* Before the GPU has power: an enabled PMP that has not bound yet defers the probe. */
+            let pmp_linked = spec.sleep_stop == chip::SleepStop::Prepare
+                && crate::sleep::pmp_linked(crate::shim::sleep_link_pmp(raw_dev))?;
+            if spec.sleep_stop == chip::SleepStop::Prepare && !pmp_linked {
+                dev_info!(dev, "no PMP link: a refused deep sleep can park the GPU\n");
             }
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
@@ -956,6 +974,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     dev_warn!(dev, "Stage A controls unavailable: {:?}\n", e);
                 }
             }
+            fw.stage_a_set_pmp_linked(pmp_linked);
             if let Err(e) = crate::shim::sleep_deep_veto(raw_dev, sleep_vetoes_deep) {
                 dev_warn!(dev, "deep sleep has no s2idle fallback for this GPU: {:?}\n", e);
             }

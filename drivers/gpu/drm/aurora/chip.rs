@@ -191,8 +191,9 @@ impl SleepSram {
 pub(crate) enum SleepStop {
     /// Stop firmware atomically at sleep commit (G16G / G17P).
     Commit,
-    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030). A sleep refused
-    /// after that leaves the firmware stopped: only a real wake restarts it.
+    /// Stop firmware before the sleep commit (G15S / T6030), in the callback that
+    /// [`crate::sleep::early_stop_callback`] names. A sleep refused after that leaves the firmware
+    /// stopped: only a real wake restarts it.
     Prepare,
 }
 
