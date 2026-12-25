@@ -59,6 +59,8 @@ struct hardware {
 	bool resident_fw;
 	/* #1445: resident firmware that starts again from its own memory */
 	bool fw_restart;
+	/* firmware that starts again from a restored data segment */
+	bool fw_restore;
 	unsigned int fw_idle_ms;
 };
 

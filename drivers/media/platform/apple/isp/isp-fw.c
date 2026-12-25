@@ -1371,6 +1371,7 @@ static bool isp_firmware_shutdown(struct apple_isp *isp)
 {
 	bool forced;
 
+	KUNIT_STATIC_STUB_REDIRECT(isp_firmware_shutdown, isp);
 	flush_workqueue(isp->wq);
 
 	if (!READ_ONCE(isp->ipc_error))
@@ -1539,9 +1540,9 @@ static void apple_isp_fw_idle_work(struct work_struct *work)
  * A firmware that did not stop was forced off (an ISP assert, 2026-11-21, or
  * a stop command that timed out, "coproc not in WFI"), so it never sent the
  * camera module its power-down: the sensor stayed powered and its green light
- * on until the next camera use. Firmware that starts again (hw->fw_restart) is
- * booted once more and stopped the normal way, which powers the module down.
- * Only once: a second forced stop is left as it is.
+ * on until the next camera use. Firmware that starts again (hw->fw_restart or
+ * hw->fw_restore) is booted once more and stopped the normal way, which powers
+ * the module down. Only once: a second forced stop is left as it is.
  */
 static void apple_isp_fw_recover_work(struct work_struct *work)
 {
@@ -1607,7 +1608,8 @@ bool apple_isp_firmware_halt(struct apple_isp *isp)
 	isp->fw_idle = false;
 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
 				ISP_FW_DEAD : ISP_FW_OFF;
-	if (forced && isp->hw->fw_restart && !isp->fw_recovering)
+	if (forced && (isp->hw->fw_restart || isp->hw->fw_restore) &&
+	    !isp->fw_recovering)
 		mod_delayed_work(system_dfl_wq, &isp->fw_recover_work,
 				 msecs_to_jiffies(500));
 	return forced;
@@ -2046,7 +2048,50 @@ static void isp_fw_test_boot_replaces_eshutdown_preserves_error(struct kunit *te
 	KUNIT_EXPECT_EQ(test, READ_ONCE(isp->ipc_error), -ETIME);
 }
 
+static bool isp_fw_test_shutdown(struct apple_isp *isp)
+{
+	/* As isp_stop_command_processor(): no stop command after an IPC error. */
+	return isp->ipc_error;
+}
+
+/*
+ * A forced stop leaves the camera module, and its light, powered. All firmware
+ * that starts again is booted and stopped once more to power it down.
+ */
+static void isp_fw_test_forced_stop_recovers(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		struct apple_isp_hw hw;
+		int ipc_error;
+		bool recovering, scheduled;
+	} runs[] = {
+		{ "restart, forced", { .resident_fw = true, .fw_restart = true },
+		  -EIO, false, true },
+		{ "restore, forced", { .fw_restore = true }, -EIO, false, true },
+		{ "restore, clean", { .fw_restore = true }, 0, false, false },
+		{ "restore, forced again", { .fw_restore = true }, -EIO, true, false },
+		{ "resident, forced", { .resident_fw = true }, -EIO, false, false },
+	};
+	struct apple_isp *isp = isp_fw_test_alloc(test, NULL, NULL);
+
+	apple_isp_firmware_init(isp);
+	kunit_activate_static_stub(test, isp_firmware_shutdown, isp_fw_test_shutdown);
+	for (unsigned int i = 0; i < ARRAY_SIZE(runs); i++) {
+		isp->hw = &runs[i].hw;
+		isp->ipc_error = runs[i].ipc_error;
+		isp->fw_recovering = runs[i].recovering;
+		isp->fw_state = ISP_FW_RUNNING;
+		pm_runtime_get_noresume(isp->dev);
+		KUNIT_EXPECT_EQ_MSG(test, apple_isp_firmware_halt(isp),
+				    !!runs[i].ipc_error, "%s", runs[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, cancel_delayed_work_sync(&isp->fw_recover_work),
+				    runs[i].scheduled, "%s", runs[i].name);
+	}
+}
+
 static struct kunit_case apple_isp_fw_test_cases[] = {
+	KUNIT_CASE(isp_fw_test_forced_stop_recovers),
 	KUNIT_CASE(isp_fw_test_free_channel_info_clears_ptrs),
 	KUNIT_CASE(isp_fw_test_fill_channel_partial_failure_clears_ptrs),
 	KUNIT_CASE(isp_fw_test_stage2_invalid_count_preserves_state),
