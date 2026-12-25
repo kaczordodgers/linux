@@ -880,6 +880,43 @@ static void isp_test_init_mock_vbq(struct apple_isp *isp, struct vb2_queue *q)
 }
 
 /*
+ * A buffer queued while userspace holds all the others goes to the firmware at
+ * once, also without the discard reserve: a second QBUF may never come.
+ */
+static void isp_test_only_buffer_requeue(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = { .gen = ISP_GEN_T8103 };
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_buffer *buf;
+	unsigned int calls = 0;
+
+	isp->hw = &hw;
+	fmt->pixelformat = V4L2_PIX_FMT_NV12;
+	fmt->num_planes = 2;
+	isp_test_init_mock_vbq(isp, &isp->vbq);
+	isp->active_vbq = &isp->vbq;
+	isp->cmd_virt = kunit_kzalloc(test, ISP_CMD_AREA_SIZE(0), GFP_KERNEL);
+	isp->chan_bh = kunit_kzalloc(test, sizeof(*isp->chan_bh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	KUNIT_ASSERT_NOT_NULL(test, isp->chan_bh);
+	for (unsigned int i = 0; i < ISP_MAX_BUFFERS; i++) {
+		isp->meta_surfs[i] = kunit_kzalloc(test, sizeof(struct isp_surf), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, isp->meta_surfs[i]);
+		isp->meta_surfs[i]->submitted = true;
+	}
+	test->priv = &calls;
+	kunit_activate_static_stub(test, ipc_chan_send, isp_test_buffer_ack);
+	set_bit(ISP_STATE_STREAMING, &isp->state);
+	buf = isp_test_init_active_buf(test, isp, &isp->vbq);
+
+	isp_vb2_buf_queue(&buf->vb.vb2_buf);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&isp->bufs_pending));
+	KUNIT_EXPECT_TRUE(test, list_is_singular(&isp->bufs_submitted));
+}
+
+/*
  * Suspending a stream that was already revoked or errored must stop hardware
  * and retire buffers without setting ISP_STATE_SLEEPING, so resume never
  * restarts the ISP or reacquires the capture privacy indicator.
@@ -1444,6 +1481,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
+	KUNIT_CASE(isp_test_only_buffer_requeue),
 	KUNIT_CASE(isp_test_submit_meta_pools),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),
