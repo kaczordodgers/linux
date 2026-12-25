@@ -47,6 +47,9 @@
 #define HEVC_SCL_DIMS	0x127ffff
 #define HEVC_DMA_CONFIG	BIT(26)
 
+/* NumPicTotalCurr is at most 8 (H.265 Annex A) */
+#define AVD_HEVC_MAX_CURR_REFS	8
+
 static inline u32 mv_color_size(u32 w, u32 h)
 {
 	/* this will waste some memory when max cu size != 64 */
@@ -1703,6 +1706,61 @@ static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
 	}
 }
 
+/*
+ * The deblocking filter only looks at the low three bits of a reference slot:
+ * two blocks that predict from slots 8 apart, with the same motion, count as
+ * predicted from the same picture and the edge between them is not filtered.
+ * A picture has at most 8 current references (NumPicTotalCurr, H.265 Annex A),
+ * while clients list the whole DPB. Move the references the slices name to the
+ * front, in the order they had, and leave the others behind them. Slices keep
+ * an index past the DPB, which marks a reference the client does not have.
+ */
+VISIBLE_IF_KUNIT void
+avd_hevc_order_refs(struct v4l2_ctrl_hevc_decode_params *decode,
+		    struct v4l2_ctrl_hevc_slice_params *sl, int num_slices)
+{
+	struct v4l2_hevc_dpb_entry dpb[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
+	u8 slot[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
+	int num = decode->num_active_dpb_entries;
+	unsigned long used = 0;
+	int i, j, next = 0;
+
+	if (num <= AVD_HEVC_MAX_CURR_REFS || num > ARRAY_SIZE(dpb))
+		return;
+
+	for (i = 0; i < num_slices; i++) {
+		if (sl[i].slice_type == V4L2_HEVC_SLICE_TYPE_I)
+			continue;
+		for (j = 0; j <= sl[i].num_ref_idx_l0_active_minus1; j++)
+			if (sl[i].ref_idx_l0[j] < num)
+				used |= BIT(sl[i].ref_idx_l0[j]);
+		if (sl[i].slice_type != V4L2_HEVC_SLICE_TYPE_B)
+			continue;
+		for (j = 0; j <= sl[i].num_ref_idx_l1_active_minus1; j++)
+			if (sl[i].ref_idx_l1[j] < num)
+				used |= BIT(sl[i].ref_idx_l1[j]);
+	}
+
+	memcpy(dpb, decode->dpb, sizeof(dpb));
+	for (i = 0; i < num; i++)
+		if (used & BIT(i))
+			slot[i] = next++;
+	for (i = 0; i < num; i++)
+		if (!(used & BIT(i)))
+			slot[i] = next++;
+	for (i = 0; i < num; i++)
+		decode->dpb[slot[i]] = dpb[i];
+
+	for (i = 0; i < num_slices; i++)
+		for (j = 0; j < ARRAY_SIZE(sl[i].ref_idx_l0); j++) {
+			if (sl[i].ref_idx_l0[j] < num)
+				sl[i].ref_idx_l0[j] = slot[sl[i].ref_idx_l0[j]];
+			if (sl[i].ref_idx_l1[j] < num)
+				sl[i].ref_idx_l1[j] = slot[sl[i].ref_idx_l1[j]];
+		}
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_order_refs);
+
 static int avd_hevc_copy_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
@@ -1845,6 +1903,9 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 				    run.num_entry_point_offsets, payload);
 	if (ret)
 		goto complete;
+	/* The run's private copies: see avd_hevc_copy_ctrls(). */
+	avd_hevc_order_refs(&hevc_ctx->scratch.decode, hevc_ctx->scratch.sl,
+			    run.num_slices);
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, &run.sl[0]);
 
