@@ -11877,7 +11877,50 @@ static void brcmf_mgmt_tx_short_frame_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_mgmt_tx(wiphy, &vif->wdev, &params, 3), -EINVAL);
 }
 
+/* The next attach after a firmware reset gets the same wiphy. */
+static void brcmf_free_wiphy_twice_test(struct kunit *test)
+{
+	static const enum nl80211_band bands[] = {
+		NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ,
+	};
+	struct ieee80211_iface_combination *combo;
+	struct ieee80211_supported_band *band;
+	struct wiphy *wiphy;
+	unsigned int i;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	combo = kzalloc_obj(*combo);
+	KUNIT_ASSERT_NOT_NULL(test, combo);
+	combo->limits = kzalloc_obj(*combo->limits);
+	wiphy->iface_combinations = combo;
+	wiphy->n_iface_combinations = 1;
+	for (i = 0; i < ARRAY_SIZE(bands); i++) {
+		band = kzalloc_obj(*band);
+		KUNIT_ASSERT_NOT_NULL(test, band);
+		band->channels = kzalloc_obj(*band->channels);
+		wiphy->bands[bands[i]] = band;
+	}
+#if IS_ENABLED(CONFIG_PM)
+	wiphy->wowlan = kmemdup(&brcmf_wowlan_support,
+				sizeof(brcmf_wowlan_support), GFP_KERNEL);
+#endif
+
+	brcmf_free_wiphy(wiphy);
+
+	/* Asserts: a second free of what is left here corrupts memory. */
+	KUNIT_ASSERT_NULL(test, wiphy->iface_combinations);
+	KUNIT_ASSERT_EQ(test, wiphy->n_iface_combinations, 0);
+	for (i = 0; i < ARRAY_SIZE(bands); i++)
+		KUNIT_ASSERT_NULL(test, wiphy->bands[bands[i]]);
+#if IS_ENABLED(CONFIG_PM)
+	KUNIT_ASSERT_NULL(test, wiphy->wowlan);
+#endif
+	brcmf_free_wiphy(wiphy);
+}
+
 static struct kunit_case brcmf_escan_teardown_cases[] = {
+	KUNIT_CASE(brcmf_free_wiphy_twice_test),
 	KUNIT_CASE(brcmf_escan_stop_shuts_down_timer_and_work),
 	KUNIT_CASE(brcmf_wl_deinit_priv_stops_escan_before_free),
 	{}
