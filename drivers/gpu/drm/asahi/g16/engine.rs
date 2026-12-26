@@ -799,8 +799,9 @@ pub(crate) struct Engine {
     /// poll so it runs once the cadence elapses.
     pub(crate) housekeeping_owed: bool,
     /// A ready job is held behind flights that all belong to its own VM, for any cause but a
-    /// failure, a cross-VM overlap or a failed dependency: one of those flights retiring is
-    /// what releases it, so repoll soon instead of after `resnap_us`.
+    /// failure, a cross-VM overlap, a failed dependency or the share budget: one of those
+    /// flights retiring is what releases it, so repoll soon instead of after `resnap_us`. The
+    /// share budget holds compute for most of the time that it applies: the usual polls do.
     pub(crate) held_wait: bool,
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
@@ -1814,7 +1815,10 @@ impl Firmware {
         s.hold_causes[cause as usize] += 1;
         if !matches!(
             cause,
-            HoldCause::DrainFailed | HoldCause::DrainCross | HoldCause::Dependency
+            HoldCause::DrainFailed
+                | HoldCause::DrainCross
+                | HoldCause::Dependency
+                | HoldCause::Share
         ) && self
             .engine
             .flights
