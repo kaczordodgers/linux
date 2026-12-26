@@ -41,6 +41,8 @@ struct dcp_v14_link {
 	wait_queue_head_t wait;
 	struct list_head events;
 	unsigned int event_count;
+	/* Queued replies to the outer call; a nested call skips them. */
+	unsigned int outer_replies;
 	unsigned int callback_count;
 	/* Callback handlers running on the caller's stack. */
 	unsigned int callback_depth;
