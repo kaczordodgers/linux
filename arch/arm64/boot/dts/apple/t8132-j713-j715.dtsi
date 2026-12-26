@@ -28,6 +28,18 @@
 	label = "USB-C MagSafe-adjacent";
 };
 
+/*
+ * Let an idle USB 3 link go to U1 and U2. dwc3-apple keeps links to hubs out
+ * of U1.
+ */
+&dwc3_0 {
+	snps,usb3_lpm_capable;
+};
+
+&dwc3_1 {
+	snps,usb3_lpm_capable;
+};
+
 /* The radio's firmware island: the J713's here, the J715 overrides it. */
 &wifi0 {
 	brcm,board-type = "apple,garden";
