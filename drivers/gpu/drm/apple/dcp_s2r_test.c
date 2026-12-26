@@ -1266,6 +1266,62 @@ static void dcp_s2r_pipe_off_since_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 }
 
+/*
+ * A crashed external processor refuses a deep sleep, unless its deep-sleep stop takes the
+ * crashed firmware and the wake restarts it, as on T8132 with firmware 27.2.
+ */
+static void dcp_s2r_crashed_ext_deep_sleep(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8132_dcpext_v27);
+	struct property power = { .name = "apple,display-power" };
+	struct apple_dcp *dcp = ctx->dcp;
+	struct notifier_block *nb = &dcp->s2r_pm_nb;
+	const int refused = notifier_from_errno(-EBUSY);
+
+	ctx->node.properties = &power;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->s2r_dt_layout_ok = true;
+	mutex_init(&dcp->ext_idle_lock);
+	dcp->ext_idle_initialized = true;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_ext_capable(dcp));
+
+#if IS_BUILTIN(CONFIG_DRM_APPLE) && defined(CONFIG_SUSPEND)
+	/* QEMU has no deep sleep of its own. Nothing below aborts the test. */
+	suspend_state_t old_state = mem_sleep_current;
+
+	mem_sleep_current = PM_SUSPEND_MEM;
+#else
+	if (pm_suspend_default_s2idle())
+		kunit_skip(test, "deep sleep isn't the default here");
+#endif
+	pm_suspend_clear_flags();
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), NOTIFY_DONE);
+	dcp->crashed = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), NOTIFY_DONE);
+
+	/* Domains left half off by a failed idle: the stop would refuse, so refuse early. */
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_domains_off = true;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), refused);
+	dcp->ext_idle_domains_off = false;
+
+	/* No firmware session to restart. */
+	dcp->rtk = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), refused);
+	dcp->rtk = (struct apple_rtkit *)1;
+
+	/* T6050 has no such stop. */
+	dcp->hw = apple_dcp_hw_t6050_dcpext;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_pm_notify(nb, PM_SUSPEND_PREPARE, NULL), refused);
+
+#if IS_BUILTIN(CONFIG_DRM_APPLE) && defined(CONFIG_SUSPEND)
+	mem_sleep_current = old_state;
+#endif
+}
+
 #ifdef CONFIG_HIBERNATION
 struct dcp_hib_restore_test_work {
 	struct apple_dcp dcp;
@@ -1642,6 +1698,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+	KUNIT_CASE(dcp_s2r_crashed_ext_deep_sleep),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),

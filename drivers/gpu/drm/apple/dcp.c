@@ -15713,6 +15713,20 @@ static void dcp_s2r_dark_finish(struct apple_dcp *dcp)
 	dcp_s2r_restart_done(dcp, ret);
 }
 
+/*
+ * dcp_s2r_ext_suspend() stops a crashed firmware cold and the wake starts it again. An idle
+ * power-off or wake that failed halfway is refused there, so it doesn't count here.
+ */
+static bool dcp_s2r_ext_recovers_crash(struct apple_dcp *dcp)
+{
+	if (!dcp_s2r_ext_capable(dcp) || IS_ERR_OR_NULL(dcp->rtk))
+		return false;
+	if (!dcp->ext_idle_initialized)
+		return true;
+	guard(mutex)(&dcp->ext_idle_lock);
+	return !dcp->ext_idle_domains_off && dcp->ext_idle_power == DCP_EXT_POWER_ON;
+}
+
 static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct apple_dcp *dcp = container_of(nb, struct apple_dcp, s2r_pm_nb);
@@ -15736,11 +15750,13 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * An external display processor that has crashed cannot take its sleep calls, and
 	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
 	 * freeze and before any device or port controller is told of it, so nothing has to be
-	 * brought back. The processor stays as it is until a reboot.
+	 * brought back. The processor stays as it is until a reboot. One whose deep-sleep
+	 * stop takes a crashed firmware sleeps instead, and that restarts it.
 	 */
 	if (action == PM_SUSPEND_PREPARE && dcp->hw.external_processor &&
 	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
-	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
+	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp) &&
+	    !dcp_s2r_ext_recovers_crash(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
 		return notifier_from_errno(-EBUSY);
 	}
