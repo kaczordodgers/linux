@@ -1518,7 +1518,7 @@ struct AopData {
     sleeping: Atomic<bool>,
     /// RTKit reported the firmware crashed. Nothing restarts it short of a reboot.
     crashed: Atomic<bool>,
-    /// The endpoints stopped for this sleep, by index.
+    /// The endpoints sent a stop for this sleep, by index.
     sleep_stopped: Atomic<u32>,
     /// The firmware was told the AP is going to sleep.
     ap_idle: Atomic<bool>,
@@ -2006,7 +2006,9 @@ impl AopData {
         }
     }
 
-    /// Sends `msg` to one endpoint and waits for its answer.
+    /// Sends `msg` to one endpoint and waits for its answer. A stop counts for
+    /// [`Self::sleep_undo`] once it is sent: the firmware may still take it
+    /// after the wait for its answer has ended.
     fn sleep_switch(&self, endpoint: u8, msg: u64) -> Result<()> {
         let index = afk_endpoint_index(endpoint).ok_or(EINVAL)?;
         self.ep_sleep[index].reset();
@@ -2014,6 +2016,10 @@ impl AopData {
             let mut guard = self.rtkit.lock();
             let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             rtk.send_message(endpoint, msg)?;
+        }
+        if msg == AFK_MSG_SLEEP {
+            self.sleep_stopped
+                .store(self.sleep_stopped.load(Relaxed) | (1 << index), Relaxed);
         }
         self.ep_sleep[index]
             .wait_timeout(AFK_SLEEP_TIMEOUT_MS)
@@ -2128,8 +2134,6 @@ impl AopData {
             if result.is_err() {
                 break;
             }
-            self.sleep_stopped
-                .store(self.sleep_stopped.load(Relaxed) | (1 << index), Relaxed);
         }
         if result.is_ok() && notice & AOP_S2R_AP_IDLE != 0 && wake_endpoint.is_none() {
             // Set first: a notice without an answer may still have been taken.
