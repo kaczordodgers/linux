@@ -949,6 +949,8 @@ pub(crate) enum Tier3Submit {
     Submitted(Fence),
     /// Pool/render slot or VM-handover backpressure; caller should wait on `Fence` in `Backlog`.
     Wait(Fence),
+    /// The command waits for `Fence` because it depends on that job, and fails with it.
+    WaitPrior(Fence),
     /// Unacked tracking slots need firmware scan before reuse; caller should retry from `Backlog`.
     Retry,
     /// Base render scratch slots are all in flight; caller should expand VM scratch outside

@@ -19825,6 +19825,21 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
+    #[test] fn test_tier3_gate_error_only_from_a_prior() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = stamp_slot!(3);
+        let (job, _) = ok!(slot.push(true));
+        for (gate_fails, want) in [(false, false), (true, true)] {
+            let (mut gate, mut failed) = (Some(job.clone()), false);
+            if !shim::fence_is_signaled(job.raw()) {
+                checks!(queue::next_gate(&mut gate, gate_fails, &mut failed)
+                    .is_some_and(|f| f.raw() == job.raw()), gate.is_some(), !failed);
+                slot.abort_all(EIO);
+            }
+            checks!(queue::next_gate(&mut gate, gate_fails, &mut failed).is_none(), gate.is_none());
+            eqs!(failed => want);
+        }
+    }
     #[test]
     fn test_tier3_query_access_ts_barrier() {
         use kernel::dma_fence::RawDmaFence;

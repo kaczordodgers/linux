@@ -8516,16 +8516,24 @@ pub(crate) fn g17p_wait_action(
     }
 }
 
+/// The gate if it still has to be waited for. Its error counts only if the kick depends on that
+/// job (`gate_fails`), not if the kick waits for room or for another program's job to end.
+pub(crate) fn next_gate(
+    gate: &mut Option<Fence>, gate_fails: bool, failed: &mut bool,
+) -> Option<Fence> {
+    let f = gate.as_ref()?;
+    if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
+    if gate_fails {
+        *failed |= shim::fence_error(f.raw()) < 0;
+    }
+    *gate = None;
+    None
+}
+
 pub(crate) fn next_wait_gated(
     gate: &mut Option<Fence>, gate_fails: bool, waits: &mut KVec<Fence>, failed: &mut bool,
 ) -> Option<Fence> {
-    if let Some(f) = gate.as_ref() {
-        if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
-        if gate_fails {
-            *failed |= shim::fence_error(f.raw()) < 0;
-        }
-        *gate = None;
-    }
+    if let Some(f) = next_gate(gate, gate_fails, failed) { return Some(f); }
     while let Some(f) = waits.last() {
         if !shim::fence_is_signaled(f.raw()) { return Some(f.clone()); }
         *failed |= shim::fence_error(f.raw()) < 0;
@@ -12306,7 +12314,7 @@ impl Queue {
                 if let Some(ts) = ts_node {
                     let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                 }
-                return Ok(Tier3Submit::Wait(wf));
+                return Ok(Tier3Submit::WaitPrior(wf));
             }
             let mut sticky_qi = g
                 .tier3_comp_fence
@@ -12334,7 +12342,7 @@ impl Queue {
                         if let Some(ts) = ts_node {
                             let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                         }
-                        return Ok(Tier3Submit::Wait(f.clone()));
+                        return Ok(Tier3Submit::WaitPrior(f.clone()));
                     }
                 }
             }
@@ -12377,7 +12385,7 @@ impl Queue {
                     if let Some(ts) = ts_node {
                         let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                     }
-                    return Ok(Tier3Submit::Wait(f.clone()));
+                    return Ok(Tier3Submit::WaitPrior(f.clone()));
                 }
             }
             if Self::tier3_render_waits_prior_compute(cmd) {
@@ -12398,7 +12406,7 @@ impl Queue {
                         if let Some(ts) = ts_node {
                             let _ = ts_list.push((cmd.end_cons, ts), GFP_KERNEL);
                         }
-                        return Ok(Tier3Submit::Wait(f.clone()));
+                        return Ok(Tier3Submit::WaitPrior(f.clone()));
                     }
                 }
             }
@@ -12475,16 +12483,9 @@ impl Queue {
             Self::resolve_tier3_deferred_many(d, &[], Some(err));
             return Ok(Next::Done);
         }
-        if let Some(g_f) = d.gate.take() {
-            if shim::fence_is_signaled(g_f.raw()) {
-                if shim::fence_error(g_f.raw()) < 0 {
-                    d.failed = true;
-                }
-            } else {
-                d.gate = Some(g_f.clone());
-                g.backlog[0].put_back(d);
-                return Ok(Next::Wait(g_f));
-            }
+        if let Some(w) = next_gate(&mut d.gate, d.gate_fails, &mut d.failed) {
+            g.backlog[0].put_back(d);
+            return Ok(Next::Wait(w));
         }
         if d.failed {
             drop(g);
@@ -12550,14 +12551,15 @@ impl Queue {
                     last_fence = Some(f);
                     d.next += 1;
                 }
-                Ok(Tier3Submit::Wait(wf)) => {
+                Ok(ref w @ (Tier3Submit::Wait(ref wf) | Tier3Submit::WaitPrior(ref wf))) => {
                     let _ = self.fw.ring_tier3_doorbells(pending_db);
                     if pending_db != 0 {
                         self.fw.arm_progress_watchdog();
                     }
                     d.gate = Some(wf.clone());
+                    d.gate_fails = matches!(w, Tier3Submit::WaitPrior(_));
                     g.backlog[0].put_back(d);
-                    return Ok(Next::Wait(wf));
+                    return Ok(Next::Wait(wf.clone()));
                 }
                 Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
                     let _ = self.fw.ring_tier3_doorbells(pending_db);
@@ -12596,6 +12598,7 @@ impl Queue {
         cmds: &[DecodedCmd],
         start_idx: usize,
         gate: Option<Fence>,
+        gate_fails: bool,
         mut waits: KVec<Fence>,
         inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
@@ -12620,7 +12623,7 @@ impl Queue {
             waits,
             inputs: KVec::new(),
             gate,
-            gate_fails: false,
+            gate_fails,
             failed: false,
             no_query_access: kick_no_query_access,
             cmds: rem_cmds,
@@ -12733,6 +12736,7 @@ impl Queue {
         };
 
         let mut defer_from: Option<(usize, Option<Fence>)> = None;
+        let mut gate_fails = false;
         let mut any_submitted = false;
         let mut last_fence: Option<Fence> = None;
         let mut exec_res: Result = Ok(());
@@ -12815,6 +12819,11 @@ impl Queue {
                             defer_from = Some((ci, Some(wf)));
                             break;
                         }
+                        Ok(Tier3Submit::WaitPrior(wf)) => {
+                            gate_fails = true;
+                            defer_from = Some((ci, Some(wf)));
+                            break;
+                        }
                         Ok(Tier3Submit::Retry | Tier3Submit::ExpandRenderScratch) => {
                             defer_from = Some((ci, None));
                             break;
@@ -12856,6 +12865,7 @@ impl Queue {
                 &cmds,
                 start_idx,
                 gate,
+                gate_fails,
                 waits,
                 inputs,
                 prepared_ts,
