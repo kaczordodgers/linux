@@ -276,6 +276,44 @@ static void qspi_policy_bank_state(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_qspi_nvram_bank_state(h), -1);
 }
 
+static void qspi_policy_unfinished_bank(struct kunit *test)
+{
+	static const unsigned char last[24] = {
+		'3', 'V', 'V', 'N', 0, 0, 1, 0, 0xff, 1, 0, 0,
+		0xfe, 0x5a, 1, 0, 0, 0x40, 0, 0, 0, 0xc0, 0, 0,
+	};
+	unsigned char h[24];
+	int i, bit;
+
+	/* Generation 0x1ff in use, 0x200 written up to its signature. */
+	memcpy(h, last, sizeof(h));
+	memset(h, 0xff, 4);
+	h[8] = 0;
+	h[9] = 2;
+	KUNIT_EXPECT_EQ(test, apple_qspi_nvram_generation(last), 0x1ffU);
+	KUNIT_EXPECT_EQ(test, apple_qspi_nvram_generation(h), 0x200U);
+	KUNIT_EXPECT_EQ(test, apple_qspi_nvram_bank_state(h), -1);
+	KUNIT_EXPECT_TRUE(test, apple_qspi_nvram_unfinished(h, last));
+	/* One other bit anywhere in the header, and it is something else. */
+	for (i = 0; i < 24; i++) {
+		for (bit = 0; bit < 8; bit++) {
+			h[i] ^= 1 << bit;
+			KUNIT_EXPECT_FALSE(test, apple_qspi_nvram_unfinished(h, last));
+			h[i] ^= 1 << bit;
+		}
+	}
+	/* A signature that is there, whole or in part: not unfinished. */
+	for (i = 0; i < 4; i++) {
+		h[i] = last[i];
+		KUNIT_EXPECT_FALSE(test, apple_qspi_nvram_unfinished(h, last));
+	}
+	/* Blank, and firmware. */
+	memset(h, 0xff, sizeof(h));
+	KUNIT_EXPECT_FALSE(test, apple_qspi_nvram_unfinished(h, last));
+	memset(h, 0, sizeof(h));
+	KUNIT_EXPECT_FALSE(test, apple_qspi_nvram_unfinished(h, last));
+}
+
 static void qspi_policy_parts(struct kunit *test)
 {
 	static const unsigned char known[][3] = {
@@ -478,6 +516,7 @@ static struct kunit_case apple_qspi_policy_cases[] = {
 	KUNIT_CASE(qspi_policy_window),
 	KUNIT_CASE(qspi_policy_window_overflow),
 	KUNIT_CASE(qspi_policy_bank_state),
+	KUNIT_CASE(qspi_policy_unfinished_bank),
 	KUNIT_CASE(qspi_policy_parts),
 	KUNIT_CASE(qspi_policy_protected),
 	KUNIT_CASE(qspi_policy_protected_bounds),

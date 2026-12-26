@@ -773,6 +773,9 @@ static int apple_qspi_read_sfdp(struct spi_mem *mem, u32 addr, u8 *buf, u32 len)
  * and latch the result: the part's SFDP density must be the size the part
  * table bounds the window with, and every bank of the window must start with
  * a v3 NVRAM store header or be erased throughout, with at least one store.
+ * The one exception is the bank behind the store in use, if a power cut left
+ * it written up to its signature. A bank whose erase was cut short stays
+ * refused: it looks the same as a store in use that lost its first sector.
  * A device tree partition that is not the NVRAM, or a part of another size,
  * admits nothing. Writes are then admitted only in the banks that the block
  * protection found in SR1 does not reach, even in part.
@@ -782,9 +785,9 @@ static int apple_qspi_qualify(struct spi_mem *mem, struct apple_qspi *qspi,
 			      const char **denial)
 {
 	unsigned long long ps, pe, ws, we;
-	u8 head[24], dword[8], sr[3];
+	u8 head[24], last[24], cut[24], dword[8], sr[3];
 	u8 *buf = NULL;
-	u64 bank, at;
+	u64 bank, at, last_at = 0, cut_at = qspi->window_end;
 	long table;
 	int state, stores = 0, ret;
 
@@ -832,14 +835,31 @@ static int apple_qspi_qualify(struct spi_mem *mem, struct apple_qspi *qspi,
 			if (memchr_inv(buf, 0xff, APPLE_QSPI_ERASE_SIZE))
 				state = -1;
 		}
+		if (state < 0 && cut_at == qspi->window_end) {
+			/* Judged below, once the store in use is known. */
+			memcpy(cut, head, sizeof(cut));
+			cut_at = bank;
+			continue;
+		}
 		if (state < 0) {
 			*denial = "window";
 			ret = -EACCES;
 			goto latch;
 		}
+		if (state && (!stores || apple_qspi_nvram_generation(head) >
+					 apple_qspi_nvram_generation(last))) {
+			memcpy(last, head, sizeof(last));
+			last_at = bank;
+		}
 		stores += state;
 	}
-	if (!stores) {
+	/* The bank behind the last one is the first. */
+	last_at += APPLE_QSPI_NVRAM_BANK;
+	if (last_at == qspi->window_end)
+		last_at = qspi->window_start;
+	if (!stores || (cut_at != qspi->window_end &&
+			(cut_at != last_at ||
+			 !apple_qspi_nvram_unfinished(cut, last)))) {
 		*denial = "window";
 		ret = -EACCES;
 		goto latch;

@@ -453,6 +453,38 @@ int main(void){
  assert(apple_qspi_exec_op(&mem,&o)==-EACCES&&!sent(0x06)&&q.qualified==-EACCES&&!strcmp(q.qualify_denial,"protected"));
  sr[0]=0;wire_count=0;assert(apple_qspi_exec_op(&mem,&o)==-EACCES&&!sent(0x06));
  puts("PASS banks: an erased bank is blank throughout; banks block protection reaches, even in part, are never written");
+ /* A power cut while aurora-bless writes the next bank, before its signature: the banks in
+  * use are 0x710000 (generation 6) and 0x720000 (7), the cut one is 0x730000 (8). */
+ #define CUT() do{FRESH();store_at(0x710000);flash[0x710008]=6;store_at(0x720000);flash[0x720008]=7;\
+  store_at(0x730000);flash[0x730008]=8;memset(flash+0x730000,0xff,4);memset(flash+0x730018,0x5a,300);}while(0)
+ #define REFUSED(addr) do{o=program(addr,1,data);wire_count=0;assert(apple_qspi_exec_op(&mem,&o)==-EACCES&&\
+  !sent(0x06)&&q.qualified==-EACCES&&!strcmp(q.qualify_denial,"window"));}while(0)
+ CUT();erase.addr.val=0x730000;assert(!apple_qspi_exec_op(&mem,&erase)&&q.qualified==1&&flash[0x730018]==0xff);
+ CUT();o=program(0x720100,1,data);assert(!apple_qspi_exec_op(&mem,&o)&&q.qualified==1);
+ /* The bank behind the window's last one is its first. */
+ FRESH();store_at(0x7f0000);flash[0x7f0008]=7;store_at(0x700000);flash[0x700008]=8;memset(flash+0x700000,0xff,4);
+ erase.addr.val=0x700000;assert(!apple_qspi_exec_op(&mem,&erase)&&q.qualified==1);
+ /* Any other byte in the header, a signature there in part among them. */
+ for(unsigned int i=0;i<24;i++){CUT();flash[0x730000+i]^=0x01;REFUSED(0x700000);}
+ for(unsigned int i=0;i<4;i++){CUT();flash[0x730000+i]="3VVN"[i];REFUSED(0x700000);}
+ /* The same bank in another place, a second one, and one without a store in use. */
+ CUT();memcpy(flash+0x740000,flash+0x730000,0x10000);memset(flash+0x730000,0xff,0x10000);REFUSED(0x700000);
+ CUT();memcpy(flash+0x740000,flash+0x730000,0x10000);REFUSED(0x700000);
+ CUT();memset(flash+0x710000,0xff,0x20000);REFUSED(0x700000);
+ /* Foreign content beside it or in its place. */
+ CUT();memset(flash+0x7a0000,0,0x10000);REFUSED(0x700000);
+ CUT();memset(flash+0x700000,0,0x10000);REFUSED(0x720100);
+ CUT();memset(flash+0x730000,0,0x10000);REFUSED(0x700000);
+ CUT();memset(flash+0x730004,0,0xfffc);REFUSED(0x700000);
+ /* The store in use, damaged: its signature, or its first sector gone. The second looks the
+  * same as a cut erase of the next bank, so that is refused too. */
+ for(unsigned int i=0;i<4;i++){CUT();memset(flash+0x730000,0xff,0x10000);flash[0x720000+i]=0xff;REFUSED(0x700000);}
+ CUT();memset(flash+0x730000,0xff,0x10000);memset(flash+0x722000,0x5a,0x1000);memset(flash+0x720000,0xff,0x1000);REFUSED(0x700000);
+ CUT();memset(flash+0x732000,0x5a,0x1000);memset(flash+0x730000,0xff,0x1000);REFUSED(0x700000);
+ /* A partition that starts a sector too early or too late. */
+ CUT();window(0x6ff000,0x7ff000);REFUSED(0x700000);
+ CUT();window(0x701000,0x7f1000);REFUSED(0x702000);
+ puts("PASS cut bank move: the next bank without its signature is admitted; damaged, foreign, half-erased or misplaced banks refused");
  /* The device tree's partition rule. */
  assert(apple_qspi_window_valid(1,2,0,0x700000,0x100000)&&apple_qspi_window_valid(1,2,0,0x24000,0x1d0000));
  assert(!apple_qspi_window_valid(1,2,1,0x700000,0x100000)&&!apple_qspi_window_valid(1,2,0,0x700000,0x101000));
@@ -560,7 +592,13 @@ def main():
             ('w25q16-size', '{ APPLE_QSPI_JEDEC_W25Q16, 0x200000, 0x1c }', '{ APPLE_QSPI_JEDEC_W25Q16, 0x800000, 0x1c }'),
             ('protected', 'op->addr.val < pe && op->addr.val + len > ps', '0'),
             ('bank-invalid', 'if (state < 0) {', 'if (0) {'),
-            ('bank-none', 'if (!stores) {', 'if (stores < 0) {'),
+            ('bank-none', 'if (!stores || (cut_at', 'if (stores < 0 || (cut_at'),
+            ('cut-bank-second', 'state < 0 && cut_at == qspi->window_end', 'state < 0'),
+            ('cut-bank-place', '(cut_at != last_at ||', '(0 ||'),
+            ('cut-bank-header', '!apple_qspi_nvram_unfinished(cut, last)', '0'),
+            ('cut-bank-signature', 'h[0] == 0xff && h[1] == 0xff && h[2] == 0xff && h[3] == 0xff &&', ''),
+            ('cut-bank-generation', 'apple_qspi_nvram_generation(last) + 1 &&', 'apple_qspi_nvram_generation(h) &&'),
+            ('cut-bank-newest', 'apple_qspi_nvram_generation(head) >', 'apple_qspi_nvram_generation(head) <'),
             ('bank-latch', 'qspi->qualified = ret;', '(void)0;'),
             ('bank-blank', 'if (memchr_inv(buf, 0xff, APPLE_QSPI_ERASE_SIZE))', 'if (0)'),
             ('protected-bank', 'op->addr.val < qspi->write_start || op->addr.val + len > qspi->write_end', '0'),

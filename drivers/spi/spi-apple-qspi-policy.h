@@ -155,6 +155,29 @@ static inline int apple_qspi_nvram_bank_state(const unsigned char h[24])
 	return -1;
 }
 
+/* The generation of a v3 store: the highest one is in use. */
+static inline unsigned int apple_qspi_nvram_generation(const unsigned char h[24])
+{
+	return h[8] | h[9] << 8 | h[10] << 16 | (unsigned int)h[11] << 24;
+}
+
+/*
+ * Whether h starts a bank that was written up to its signature. aurora-bless
+ * programs those four bytes last, so nothing reads the bank as a store yet,
+ * and a power cut leaves it so. The rest of the header is known: it is that
+ * of the store in use, last, one generation later. A signature that is there
+ * in part is refused, as it may be a damaged store.
+ */
+static inline int apple_qspi_nvram_unfinished(const unsigned char h[24],
+					      const unsigned char last[24])
+{
+	return h[0] == 0xff && h[1] == 0xff && h[2] == 0xff && h[3] == 0xff &&
+		!memcmp(h + 4, last + 4, 4) &&
+		apple_qspi_nvram_generation(h) ==
+			apple_qspi_nvram_generation(last) + 1 &&
+		!memcmp(h + 12, last + 12, 12);
+}
+
 /*
  * The boot NOR parts whose nvram partition may be written: the JEDEC ID, the
  * physical size, which bounds the window (a three-byte address past it wraps
