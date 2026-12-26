@@ -126,6 +126,12 @@ static bool tb_xdomain_copy(struct tb_cfg_request *req,
 {
 	size_t len = min_t(size_t, pkg->frame.size, req->response_size);
 
+	/* A router on the way refused the packet, the other host didn't reply */
+	if (pkg->frame.eof == TB_CFG_PKG_ERROR) {
+		req->result.err = -EIO;
+		return true;
+	}
+
 	memcpy(req->response, pkg->buffer, len);
 	req->result.err = 0;
 	return true;

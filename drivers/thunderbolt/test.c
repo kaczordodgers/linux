@@ -5557,6 +5557,66 @@ static void tb_test_xdp_properties_progress(struct kunit *test)
 	kfree(block);
 }
 
+/* Hands the request the packet in the test's priv, as tb_ctl_rx_callback() does. */
+static struct tb_cfg_result tb_test_xdomain_reply_sync(struct tb_ctl *ctl,
+						       struct tb_cfg_request *req,
+						       int timeout_msec)
+{
+	struct kunit *test = kunit_get_current_test();
+	const struct ctl_pkg *pkg = test->priv;
+
+	KUNIT_EXPECT_TRUE(test, req->match(req, pkg));
+	KUNIT_EXPECT_TRUE(test, req->copy(req, pkg));
+	return req->result;
+}
+
+/* An error packet from a router on the way is no reply of the other host. */
+static void tb_test_xdomain_error_packet(struct kunit *test)
+{
+	struct cfg_error_pkg error = {
+		.header = tb_cfg_make_header(0),
+		.error = TB_CFG_ERROR_PORT_NOT_CONNECTED,
+		.port = 1,
+	};
+	struct tb_xdp_header request = {
+		.xd_hdr.route_lo = 1,
+		.uuid = tb_test_service_uuid,
+		.type = PROPERTIES_CHANGED_REQUEST,
+	};
+	struct tb_xdp_header reply = request, response = {};
+	static const struct tb_xdp_header untouched;
+	struct tb_xdomain *xd;
+	struct ctl_pkg *pkg;
+
+	xd = kunit_kzalloc(test, sizeof(*xd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, xd);
+	xd->tb = kunit_kzalloc(test, sizeof(*xd->tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, xd->tb);
+	pkg = kunit_kzalloc(test, sizeof(*pkg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pkg);
+	test->priv = pkg;
+	kunit_activate_static_stub(test, tb_cfg_request_sync, tb_test_xdomain_reply_sync);
+
+	pkg->buffer = &error;
+	pkg->frame.size = sizeof(error);
+	pkg->frame.eof = TB_CFG_PKG_ERROR;
+	KUNIT_EXPECT_EQ(test, tb_xdomain_request(xd, &request, sizeof(request),
+						 TB_CFG_PKG_XDOMAIN_REQ,
+						 &response, sizeof(response),
+						 TB_CFG_PKG_XDOMAIN_RESP, 1000), -EIO);
+	KUNIT_EXPECT_MEMEQ(test, &response, &untouched, sizeof(response));
+
+	reply.type = PROPERTIES_CHANGED_RESPONSE;
+	pkg->buffer = &reply;
+	pkg->frame.size = sizeof(reply);
+	pkg->frame.eof = TB_CFG_PKG_XDOMAIN_RESP;
+	KUNIT_EXPECT_EQ(test, tb_xdomain_request(xd, &request, sizeof(request),
+						 TB_CFG_PKG_XDOMAIN_REQ,
+						 &response, sizeof(response),
+						 TB_CFG_PKG_XDOMAIN_RESP, 1000), 0);
+	KUNIT_EXPECT_MEMEQ(test, &response, &reply, sizeof(response));
+}
+
 /* Routers whose hop entries go out of the adapters listed, one per read. */
 struct tb_test_hops {
 	unsigned int reads, count;
@@ -6205,6 +6265,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_standby_domain_lifecycle),
 	KUNIT_CASE(tb_test_dp_bandwidth_request_port),
 	KUNIT_CASE(tb_test_xdp_properties_progress),
+	KUNIT_CASE(tb_test_xdomain_error_packet),
 	KUNIT_CASE(tb_test_path_discover_out_port),
 	KUNIT_CASE(tb_test_path_discover_shorter),
 	KUNIT_CASE(tb_test_path_discover_out_port_zero),
