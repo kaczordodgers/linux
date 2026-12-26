@@ -145,10 +145,10 @@ static bool mt_link_loss_test_event(struct mt_link_loss_test *ctx, u8 bss, u8 re
 	return ctx->ended != ended;
 }
 
-static void mt_link_loss_test_heard(struct mt7932 *m, unsigned long ago)
+static void mt_link_loss_test_heard(struct mt7932 *m, unsigned int ago_ms)
 {
 	m->station_rx_packets = 1;
-	m->station_rx_time = jiffies - ago;
+	m->station_rx_time = ktime_get_boottime_ns() - (u64)ago_ms * NSEC_PER_MSEC;
 }
 
 static void mt_beacon_loss_span_test(struct kunit *test)
@@ -208,7 +208,7 @@ static void mt_beacon_timeout_stale_rx_test(struct kunit *test)
 
 	/* The last frame came before the span: the link is gone. */
 	ctx->m.station_beacon_tu = 100;
-	mt_link_loss_test_heard(&ctx->m, msecs_to_jiffies(mt7932_beacon_loss_ms(100)) + 1);
+	mt_link_loss_test_heard(&ctx->m, mt7932_beacon_loss_ms(100) + 1);
 	KUNIT_EXPECT_TRUE(test, mt_link_loss_test_event(ctx, 0, 0));
 	KUNIT_EXPECT_FALSE(test, ctx->m.connected);
 }

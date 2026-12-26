@@ -1211,12 +1211,12 @@ void mt_beacon_timeout_event(struct mt7932 *m, const struct mt7932_event *event)
 		return;
 	/* Pairs with the release that publishes the data path and its lock. */
 	if (smp_load_acquire(&m->data_ready)) {
-		unsigned long span;
+		u64 span;
 
 		spin_lock(&m->data_lock);
-		span = msecs_to_jiffies(mt7932_beacon_loss_ms(m->station_beacon_tu));
-		rx_recent = m->station_rx_packets && span &&
-			    time_before(jiffies, m->station_rx_time + span);
+		span = (u64)mt7932_beacon_loss_ms(m->station_beacon_tu) * NSEC_PER_MSEC;
+		rx_recent = m->station_rx_packets &&
+			    ktime_get_boottime_ns() - m->station_rx_time < span;
 		spin_unlock(&m->data_lock);
 	}
 	if (rx_recent) {

@@ -235,8 +235,11 @@ struct mt7932 {
 	struct rate_info station_rx_rate;
 	unsigned long station_rx_rate_time;
 	bool station_rx_rate_valid;
-	/* The last frame from the AP, once station_rx_packets counts one. */
-	unsigned long station_rx_time;
+	/* The last frame from the AP, once station_rx_packets counts one. In
+	 * CLOCK_BOOTTIME ns: the AP can go away while the host sleeps, and
+	 * jiffies stand still then.
+	 */
+	u64 station_rx_time;
 	/* The associated AP's beacon interval, in TU. */
 	u16 station_beacon_tu;
 	/* Connection quality monitor, protected by response_lock. */

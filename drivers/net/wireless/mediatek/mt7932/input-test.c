@@ -745,6 +745,42 @@ static void mt7932_rx_6g_ap_change_disconnect_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->powers), 0);
 }
 
+/* An AP that was heard just before the host slept is not heard just now. */
+static void mt7932_beacon_timeout_after_sleep_test(struct kunit *test)
+{
+#if IS_BUILTIN(CONFIG_MT7932_FULLMAC) && defined(CONFIG_PM_SLEEP) && \
+	defined(CONFIG_RTC_HCTOSYS_DEVICE)
+	static const struct timespec64 slept = { .tv_sec = 10 };
+	u8 packet[36 + MT7932_BEACON_TIMEOUT_LENGTH] = {};
+	struct mt7932_event lost = { .packet = packet, .length = sizeof(packet) };
+	struct mt7932 *m = &mt_idle_rx_init(test)->m;
+	unsigned long flags;
+
+	/* The state of a suspend-to-idle that keeps the association. */
+	m->idle.requested = true;
+	m->idle.filtering = true;
+	m->station_beacon_tu = 1000;
+	rx_deliver(m, (struct rx_record) { 3, 0 }, 1, 0, false);
+	KUNIT_ASSERT_EQ(test, m->station_rx_packets, 1);
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_beacon_timeout_event(m, &lost);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	KUNIT_EXPECT_TRUE(test, m->connected);
+	KUNIT_EXPECT_FALSE(test, m->idle_disconnect);
+
+	/* Moves the clocks as a sleep does: CLOCK_BOOTTIME, but not jiffies. */
+	timekeeping_inject_sleeptime64(&slept);
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_beacon_timeout_event(m, &lost);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	KUNIT_EXPECT_FALSE(test, m->connected);
+	KUNIT_EXPECT_TRUE(test, m->idle_disconnect);
+#else
+	kunit_skip(test, "needs a built-in driver and CONFIG_RTC_HCTOSYS_DEVICE");
+#endif
+}
+
 static struct kunit_case mt7932_input_test_cases[] = {
 	KUNIT_CASE(mt7932_idle_rx_test),
 	KUNIT_CASE(mt7932_rx_6g_ap_change_disconnect_test),
@@ -765,6 +801,7 @@ static struct kunit_case mt7932_input_test_cases[] = {
 	KUNIT_CASE(mt7932_rx_sequence_domains_test),
 	KUNIT_CASE(mt7932_rx_open_duplicate_test),
 	KUNIT_CASE(mt7932_rx_switch_announced_test),
+	KUNIT_CASE(mt7932_beacon_timeout_after_sleep_test),
 	{}
 };
 

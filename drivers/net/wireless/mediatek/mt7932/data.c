@@ -284,7 +284,7 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 		/* Still evidence of a live AP for the beacon timeout handler. */
 		spin_lock(&m->data_lock);
 		m->station_rx_packets++;
-		m->station_rx_time = jiffies;
+		m->station_rx_time = ktime_get_boottime_ns();
 		spin_unlock(&m->data_lock);
 		m->idle.rx_validated++;
 		if (m->idle.match_enabled && !m->idle.matched && mt_rf_allowed(m) &&
@@ -320,7 +320,7 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 	m->rx_ethernet++;
 	spin_lock(&m->data_lock);
 	m->station_rx_packets++;
-	m->station_rx_time = jiffies;
+	m->station_rx_time = ktime_get_boottime_ns();
 	m->rx_band_records[frame->band == NL80211_BAND_2GHZ ? 0 :
 			   frame->band == NL80211_BAND_5GHZ ? 1 : 2]++;
 	m->station_rx_bytes += frame->length;
