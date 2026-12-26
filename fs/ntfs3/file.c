@@ -1399,7 +1399,15 @@ int ntfs_file_open(struct inode *inode, struct file *file)
 	if ((ni->ni_flags & NI_FLAG_COMPRESSED_MASK) &&
 	    (file->f_flags & (O_WRONLY | O_RDWR | O_TRUNC))) {
 #ifdef CONFIG_NTFS3_LZX_XPRESS
-		int err = ni_decompress_file(ni);
+		int err = 0;
+
+		/* Two programs can open the file at once, unpack it only once. */
+		inode_lock(inode);
+		if (is_bad_ni(ni))
+			err = -EINVAL;
+		else if (ni->ni_flags & NI_FLAG_COMPRESSED_MASK)
+			err = ni_decompress_file(ni);
+		inode_unlock(inode);
 
 		if (err)
 			return err;
