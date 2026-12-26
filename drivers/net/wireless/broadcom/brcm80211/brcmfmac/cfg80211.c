@@ -8393,6 +8393,13 @@ static bool brcmf_is_linkdown(struct brcmf_cfg80211_vif *vif,
 	return false;
 }
 
+/* The AP ends a link with a frame, which the firmware reports as an _IND event. */
+static bool brcmf_is_local_linkdown(const struct brcmf_event_msg *e)
+{
+	return e->event_code != BRCMF_E_DEAUTH_IND &&
+	       e->event_code != BRCMF_E_DISASSOC_IND;
+}
+
 static bool brcmf_is_nonetwork(struct brcmf_cfg80211_info *cfg,
 			       const struct brcmf_event_msg *e)
 {
@@ -9255,10 +9262,7 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 			brcmf_bss_connect_done(cfg, ndev, e, false);
 			brcmf_link_down(ifp->vif,
 					brcmf_map_fw_linkdown_reason(e),
-					e->event_code &
-					(BRCMF_E_DEAUTH_IND |
-					BRCMF_E_DISASSOC_IND)
-					? false : true);
+					brcmf_is_local_linkdown(e));
 			brcmf_init_prof(ndev_to_prof(ndev));
 			if (ndev != cfg_to_ndev(cfg))
 				complete(&cfg->vif_disabled);
@@ -11916,8 +11920,31 @@ static void brcmf_fwsup_roam_authorize_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, brcmf_fwsup_roam_reported(&p));
 }
 
+/* Only a frame from the AP makes the end of a link the AP's doing. */
+static void brcmf_local_linkdown_test(struct kunit *test)
+{
+	static const struct {
+		u32 event;
+		bool local;
+	} cases[] = {
+		{ BRCMF_E_DEAUTH, true },
+		{ BRCMF_E_DEAUTH_IND, false },
+		{ BRCMF_E_DISASSOC_IND, false },
+		{ BRCMF_E_LINK, true },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct brcmf_event_msg e = { .event_code = cases[i].event };
+
+		KUNIT_EXPECT_EQ_MSG(test, brcmf_is_local_linkdown(&e), cases[i].local,
+				    "event %u", cases[i].event);
+	}
+}
+
 static struct kunit_case brcmf_fwsup_roam_cases[] = {
 	KUNIT_CASE(brcmf_fwsup_roam_authorize_test),
+	KUNIT_CASE(brcmf_local_linkdown_test),
 	{}
 };
 
