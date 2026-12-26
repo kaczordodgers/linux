@@ -152,6 +152,13 @@ impl Progress {
 /// least once per `AGE_TURNS` publications for each level it is behind (linux#5432).
 const AGE_TURNS: u64 = 64;
 
+/// GPU time of compute that may be published at once while renders of another VM wait for it, us:
+/// half a frame at 120 Hz. A longer command still goes alone. As `SHARE_BUDGET_NS` on G15.
+const SHARE_BUDGET_US: u64 = 4_000;
+/// How long [`SHARE_BUDGET_US`] applies after a render was held behind compute of another VM, ns:
+/// long enough for a compositor that draws only now and then. As on G15.
+const SHARE_WINDOW_NS: u64 = 500_000_000;
+
 /// Resolved in-flight producer target for a hardware ring barrier.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct WaitTarget {
@@ -554,10 +561,12 @@ pub(crate) enum HoldCause {
     Dependency,
     /// Any other admission refusal behind in-flight work.
     Other,
+    /// Published compute uses up [`SHARE_BUDGET_US`].
+    Share,
 }
 
 impl HoldCause {
-    pub(crate) const COUNT: usize = 7;
+    pub(crate) const COUNT: usize = 8;
     pub(crate) const NAMES: [&'static str; Self::COUNT] = [
         "drain_failed",
         "drain_initbm",
@@ -566,6 +575,7 @@ impl HoldCause {
         "slot",
         "dependency",
         "other",
+        "share",
     ];
 }
 
@@ -798,6 +808,8 @@ pub(crate) struct Engine {
     /// Until then (`ktime_get_ns`), other ready work goes before long compute
     /// ([`sizes::LONG_COMPUTE_GAP_NS`]).
     pub(crate) long_compute_gap_ns: u64,
+    /// When a render was last held behind compute of another VM (`ktime_get_ns`, 0: never).
+    contended_ns: u64,
     /// When each compute pipe last retired a command (`ktime_get_ns`).
     pub(crate) compute_retired_ns: [u64; sizes::COMPUTE_PIPES],
     /// Progress tracking of the oldest flights of compute pipes `0..COMPUTE_PIPES` and of each
@@ -855,6 +867,7 @@ impl Engine {
             held_wait: false,
             coalesce_deadline_ns: 0,
             long_compute_gap_ns: 0,
+            contended_ns: 0,
             compute_retired_ns: [0; sizes::COMPUTE_PIPES],
             progress_flight: [0; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
             progress: [None; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS],
@@ -939,6 +952,36 @@ impl Engine {
             }
         }
         best
+    }
+
+    /// What published compute leaves of [`SHARE_BUDGET_US`], or `None` when no render was held
+    /// behind compute of another VM within [`SHARE_WINDOW_NS`]. A queue whose commands were not
+    /// measured yet uses up the budget with one.
+    fn share_left_us(&self) -> Option<u64> {
+        if self.contended_ns == 0 || now_ns().saturating_sub(self.contended_ns) >= SHARE_WINDOW_NS {
+            return None;
+        }
+        let used: u64 = self
+            .flights
+            .iter()
+            .filter(|f| f.computes != 0)
+            .map(|f| match f.job.queue.compute_ewma_us.load(Ordering::Relaxed) {
+                0 => SHARE_BUDGET_US,
+                mean => u64::from(mean) * u64::from(f.computes),
+            })
+            .sum();
+        Some(SHARE_BUDGET_US.saturating_sub(used))
+    }
+
+    /// Compute commands of `queue` that may follow the first one of a prefix under the budget.
+    fn share_more(&self, queue: &super::queue::QueueState) -> usize {
+        let Some(left) = self.share_left_us() else {
+            return usize::MAX;
+        };
+        match queue.compute_ewma_us.load(Ordering::Relaxed) {
+            0 => 0,
+            mean => (left / u64::from(mean)).saturating_sub(1) as usize,
+        }
     }
 
     /// Removes `job` from `pending`.
@@ -1316,6 +1359,15 @@ impl Firmware {
             // VM, or recovery/InitBM in flight).
             if !self.engine.flights.is_empty() && !self.can_queue_behind(&job) {
                 if self.needs_engine_drain(&job) {
+                    if matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
+                        && self
+                            .engine
+                            .flights
+                            .iter()
+                            .any(|f| f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    {
+                        self.engine.contended_ns = now_ns();
+                    }
                     self.note_hold(&job, true);
                     break;
                 }
@@ -1744,6 +1796,10 @@ impl Firmware {
             HoldCause::Dependency
         } else if self.blocked_on_slot_headroom(job) {
             HoldCause::Slot
+        } else if matches!(render, Some(Command::Compute(_)))
+            && self.engine.share_left_us() == Some(0)
+        {
+            HoldCause::Share
         } else {
             HoldCause::Other
         }
@@ -1818,7 +1874,8 @@ impl Firmware {
     ///   `ComputeSlot` and hardware UMA slot (`COMPUTE_UMA_SLOT + index`), unless `query_access`
     ///   is set and a same-queue predecessor in its compute or render barrier prefix has
     ///   CPU-published timestamp outputs that have not retired yet
-    ///   (`DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS` clears `query_access`).
+    ///   (`DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS` clears `query_access`). While renders of another
+    ///   VM wait for compute, only until the published compute uses up [`SHARE_BUDGET_US`].
     /// - Render queues behind healthy non-InitBM render and compute flights of its own VM (up
     ///   to [`params::render_flights`] active renders), rotating `PassSlot` (`0..RENDER_SLOTS`)
     ///   while reusing that VM's warm PB/UMA allocator slot (`Pools::can_pipeline_within`,
@@ -1913,6 +1970,7 @@ impl Firmware {
                     && !self.slots.compute_uma_quarantined(uma_mask)
                     && !waits_for_timestamps
                     && compute_count < params::compute_flights()
+                    && e.share_left_us() != Some(0)
                     && !self.slots.compute_exhausted()
                     && super::recovery::logic::next_ordinal(e.ordinal).is_some()
                     && job
@@ -3368,7 +3426,8 @@ impl Firmware {
                     .min(sizes::COMPUTE_SLOTS.saturating_sub(1))
                     .min(ring_more)
                     .min(pipe_fold_cap)
-                    .min(ooo_more);
+                    .min(ooo_more)
+                    .min(self.engine.share_more(&job.queue));
                 let rt_head = job.resources.compute_scs() || c.is_rt();
                 let head_waited_compute = job
                     .command_order(index)
