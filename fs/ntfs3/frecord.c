@@ -1893,6 +1893,9 @@ enum REPARSE_SIGN ni_parse_reparse(struct ntfs_inode *ni, struct ATTRIB *attr,
 	return REPARSE_LINK;
 }
 
+static int ni_read_frame_mem(struct ntfs_inode *ni, u64 frame_vbo,
+			     char *frame_mem, u32 frame_size, int copy);
+
 static struct folio *ntfs_lock_new_page(struct address_space *mapping,
 					pgoff_t index, gfp_t gfp)
 {
@@ -1918,6 +1921,40 @@ static struct folio *ntfs_lock_new_page(struct address_space *mapping,
 		return ERR_PTR(-ENOMEM);
 	__folio_set_locked(folio);
 	return folio;
+}
+
+/*
+ * ni_read_small_frames - Fill a folio that holds more than one frame.
+ *
+ * Xpress frames can be 4K or 8K, and a page can be 16K or 64K.
+ */
+static int ni_read_small_frames(struct ntfs_inode *ni, struct folio *folio,
+				u32 frame_size)
+{
+	u64 vbo = folio_pos(folio);
+	loff_t i_size = i_size_read(&ni->vfs_inode);
+	char *kaddr = kmap_local_folio(folio, 0);
+	u32 off;
+	int err = 0;
+
+	ni_lock(ni);
+	for (off = 0; off < PAGE_SIZE && !err; off += frame_size) {
+		if (vbo + off >= i_size) {
+			memset(kaddr + off, 0, PAGE_SIZE - off);
+			break;
+		}
+		err = ni_read_frame_mem(ni, vbo + off, kaddr + off, frame_size,
+					0);
+	}
+	ni_unlock(ni);
+	kunmap_local(kaddr);
+
+	if (!err) {
+		flush_dcache_folio(folio);
+		folio_mark_uptodate(folio);
+	}
+
+	return err;
 }
 
 /*
@@ -1959,6 +1996,11 @@ int ni_read_folio_cmpr(struct ntfs_inode *ni, struct folio *folio)
 	frame = vbo >> frame_bits;
 	frame_vbo = (u64)frame << frame_bits;
 	idx = (vbo - frame_vbo) >> PAGE_SHIFT;
+
+	if (frame_size < PAGE_SIZE) {
+		err = ni_read_small_frames(ni, folio, frame_size);
+		goto out;
+	}
 
 	pages_per_frame = frame_size >> PAGE_SHIFT;
 	pages = kzalloc_objs(struct page *, pages_per_frame, GFP_NOFS);
@@ -2019,6 +2061,7 @@ int ni_decompress_file(struct ntfs_inode *ni)
 	struct address_space *mapping = inode->i_mapping;
 	gfp_t gfp_mask = mapping_gfp_mask(mapping);
 	struct page **pages = NULL;
+	char *small_frame = NULL;
 	struct ATTR_LIST_ENTRY *le;
 	struct ATTRIB *attr;
 	CLST vcn, cend, lcn, clen, end;
@@ -2051,6 +2094,15 @@ int ni_decompress_file(struct ntfs_inode *ni)
 		goto out;
 	}
 
+	if (frame_size < PAGE_SIZE) {
+		/* A frame has no page of its own. */
+		small_frame = kmalloc(frame_size, GFP_NOFS);
+		if (!small_frame) {
+			err = -ENOMEM;
+			goto out;
+		}
+	}
+
 	/*
 	 * Step 1: Decompress data and copy to new allocated clusters.
 	 */
@@ -2067,6 +2119,16 @@ int ni_decompress_file(struct ntfs_inode *ni)
 						  false);
 			if (err)
 				goto out;
+		}
+
+		if (small_frame) {
+			err = ni_read_frame_mem(ni, vbo, small_frame,
+						frame_size, 1);
+			if (err)
+				goto out;
+
+			cond_resched();
+			continue;
 		}
 
 		for (i = 0; i < pages_per_frame; i++, index++) {
@@ -2200,6 +2262,7 @@ remove_wof:
 	mapping->a_ops = &ntfs_aops;
 
 out:
+	kfree(small_frame);
 	kfree(pages);
 	if (err)
 		_ntfs_bad_inode(inode);
@@ -2272,39 +2335,25 @@ out2:
 #endif
 
 /*
- * ni_read_frame
- *
- * Pages - Array of locked pages.
+ * ni_read_frame_mem - Read one frame into mapped memory.
  */
-int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
-		  u32 pages_per_frame, int copy)
+static int ni_read_frame_mem(struct ntfs_inode *ni, u64 frame_vbo,
+			     char *frame_mem, u32 frame_size, int copy)
 {
 	int err;
 	struct ntfs_sb_info *sbi = ni->mi.sbi;
 	u8 cluster_bits = sbi->cluster_bits;
 	char *frame_ondisk = NULL;
-	char *frame_mem = NULL;
 	struct ATTR_LIST_ENTRY *le = NULL;
 	struct runs_tree *run = &ni->file.run;
 	u64 valid_size = ni->i_valid;
 	u64 vbo_disk;
 	size_t unc_size = 0;
-	u32 frame_size, i, ondisk_size;
+	u32 ondisk_size;
 	struct ATTRIB *attr;
 	CLST frame, clst_data;
 
 	ni = ni->base;
-	/*
-	 * To simplify decompress algorithm do vmap for source
-	 * and target pages.
-	 */
-	frame_size = pages_per_frame << PAGE_SHIFT;
-	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL);
-	if (!frame_mem) {
-		err = -ENOMEM;
-		goto out;
-	}
-
 	attr = ni_find_attr(ni, NULL, &le, ATTR_DATA, NULL, 0, NULL, NULL);
 	if (!attr) {
 		err = -ENOENT;
@@ -2519,6 +2568,33 @@ out1:
 		up_read(&ni->file.run_lock);
 	}
 #endif
+	return err;
+}
+
+/*
+ * ni_read_frame
+ *
+ * Pages - Array of locked pages.
+ */
+int ni_read_frame(struct ntfs_inode *ni, u64 frame_vbo, struct page **pages,
+		  u32 pages_per_frame, int copy)
+{
+	int err;
+	u32 i;
+	char *frame_mem;
+
+	/*
+	 * To simplify decompress algorithm do vmap for source
+	 * and target pages.
+	 */
+	frame_mem = vmap(pages, pages_per_frame, VM_MAP, PAGE_KERNEL);
+	if (!frame_mem) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	err = ni_read_frame_mem(ni, frame_vbo, frame_mem,
+				pages_per_frame << PAGE_SHIFT, copy);
 	vunmap(frame_mem);
 out:
 	if (!err) {
