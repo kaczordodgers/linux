@@ -981,7 +981,7 @@ struct wireless_dev *brcmf_apsta_add_vif(struct wiphy *wiphy, const char *name,
 		err = brcmf_cfg80211_request_ap_if(ifp);
 	if (err) {
 		brcmf_cfg80211_arm_vif_event(cfg, NULL);
-		goto fail;
+		goto fail_event;
 	}
 
 	/* wait for firmware event */
@@ -991,7 +991,7 @@ struct wireless_dev *brcmf_apsta_add_vif(struct wiphy *wiphy, const char *name,
 	if (!err) {
 		bphy_err(drvr, "timeout occurred\n");
 		err = -EIO;
-		goto fail;
+		goto fail_event;
 	}
 
 	/* interface created in firmware */
@@ -1012,6 +1012,22 @@ struct wireless_dev *brcmf_apsta_add_vif(struct wiphy *wiphy, const char *name,
 
 	return &ifp->vif->wdev;
 
+fail_event:
+	/*
+	 * IF_ADD can have bound the vif to a listed interface although the
+	 * request or the wait failed. That interface still points at the vif,
+	 * so remove both.
+	 */
+	ifp = vif->ifp;
+	if (ifp) {
+		brcmf_cfg80211_arm_vif_event(cfg, vif);
+		if (!brcmf_fil_bsscfg_data_set(ifp, "interface_remove", NULL, 0))
+			brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_DEL,
+						      BRCMF_VIF_EVENT_TIMEOUT);
+		brcmf_remove_interface(ifp, true);
+		brcmf_cfg80211_arm_vif_event(cfg, NULL);
+		return ERR_PTR(err);
+	}
 fail:
 	brcmf_free_vif(vif);
 	return ERR_PTR(err);

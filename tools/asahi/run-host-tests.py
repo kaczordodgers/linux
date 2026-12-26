@@ -912,6 +912,9 @@ ASAHI_TESTS = {
                                    'd3-timeout-refuse', 'd3-timeout-wowl',
                                    'd3-timeout-dma', 'd3-timeout-hot',
                                    'd3-timeout-reset', 'd3-timeout-irq'), out()),
+    'brcmf-vif-add-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('request-frees-vif', 'timeout-frees-vif', 'remove-unarmed',
+                                   'keep-in-firmware'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
