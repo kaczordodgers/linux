@@ -1933,20 +1933,20 @@ static int ni_read_small_frames(struct ntfs_inode *ni, struct folio *folio,
 {
 	u64 vbo = folio_pos(folio);
 	loff_t i_size = i_size_read(&ni->vfs_inode);
+	size_t end = i_size > vbo ? min_t(u64, i_size - vbo, PAGE_SIZE) : 0;
 	char *kaddr = kmap_local_folio(folio, 0);
-	u32 off;
+	size_t off;
 	int err = 0;
 
 	ni_lock(ni);
-	for (off = 0; off < PAGE_SIZE && !err; off += frame_size) {
-		if (vbo + off >= i_size) {
-			memset(kaddr + off, 0, PAGE_SIZE - off);
-			break;
-		}
+	for (off = 0; off < end && !err; off += frame_size) {
 		err = ni_read_frame_mem(ni, vbo + off, kaddr + off, frame_size,
 					0);
 	}
 	ni_unlock(ni);
+
+	/* The last frame may be unpacked only up to the end of the file. */
+	memset(kaddr + end, 0, PAGE_SIZE - end);
 	kunmap_local(kaddr);
 
 	if (!err) {
@@ -2096,7 +2096,7 @@ int ni_decompress_file(struct ntfs_inode *ni)
 
 	if (frame_size < PAGE_SIZE) {
 		/* A frame has no page of its own. */
-		small_frame = kmalloc(frame_size, GFP_NOFS);
+		small_frame = kzalloc(frame_size, GFP_NOFS);
 		if (!small_frame) {
 			err = -ENOMEM;
 			goto out;
@@ -2157,6 +2157,16 @@ int ni_decompress_file(struct ntfs_inode *ni)
 			goto out;
 
 		cond_resched();
+	}
+
+	if (small_frame) {
+		/*
+		 * The unpacked data is only in the cache of the block device
+		 * and not in the cache of the file, which reads from the disk.
+		 */
+		err = sync_blockdev(sbi->sb->s_bdev);
+		if (err)
+			goto out;
 	}
 
 remove_wof:
