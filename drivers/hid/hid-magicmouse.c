@@ -2541,6 +2541,9 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 		queue_work(msc->haptics->wq, &msc->haptic_mode_work);
 
 	was_deep = msc->haptic_force.deep_down;
+	/* A click re-anchors the motion state, so this is travel since then. */
+	if (msc->haptic_force.button_down && msc->haptic_motion.travelled)
+		msc->haptic_force.dragging = true;
 	eff_press_thr = msc->haptic_force.button_down ? press_thr :
 			magicmouse_haptic_motion_press_threshold(press_thr,
 								 &msc->haptic_motion);
@@ -4822,6 +4825,62 @@ static void test_hard_press_single_force_click(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, magicmouse_test_report(test, &ctx, &f, 1));
 }
 
+/* Send enough reports for the force filter to settle and return the button. */
+static bool magicmouse_test_hold(struct kunit *test, struct magicmouse_press_test *ctx,
+				 int y, int pressure)
+{
+	struct tp_finger f = magicmouse_test_finger(1, 1200, pressure);
+	bool down = false;
+	int i;
+
+	f.abs_y = cpu_to_le16(y);
+	for (i = 0; i < 6; i++)
+		down = magicmouse_test_report(test, ctx, &f, 1);
+	return down;
+}
+
+/* The Force Click key must not change while a click drags. */
+static void test_force_click_leaves_drag_alone(struct kunit *test)
+{
+	struct magicmouse_press_test ctx;
+	struct input_dev *key;
+
+	magicmouse_press_setup(test, &ctx);
+	key = devm_input_allocate_device(&ctx.st->hdev->dev);
+	KUNIT_ASSERT_NOT_NULL(test, key);
+	input_set_capability(key, EV_KEY, haptic_deep_keycode);
+	ctx.msc->force_input = key;
+
+	/* Click, drag 3 mm, then press hard and ease off again. */
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 0, 200));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 300, 200));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 300, 900));
+	KUNIT_EXPECT_FALSE(test, test_bit(haptic_deep_keycode, key->key));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 300, 200));
+	KUNIT_EXPECT_EQ(test, ctx.deep_presses, 0U);
+	KUNIT_EXPECT_FALSE(test, magicmouse_test_hold(test, &ctx, 300, 0));
+
+	/* The next click starts afresh, and 1 mm of slip is no drag. */
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 300, 200));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 400, 900));
+	KUNIT_EXPECT_TRUE(test, test_bit(haptic_deep_keycode, key->key));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 400, 200));
+	KUNIT_EXPECT_FALSE(test, test_bit(haptic_deep_keycode, key->key));
+	KUNIT_EXPECT_FALSE(test, magicmouse_test_hold(test, &ctx, 400, 0));
+
+	/* Press hard first, then drag and ease off: the key waits for the release. */
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 400, 900));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 700, 900));
+	KUNIT_EXPECT_TRUE(test, magicmouse_test_hold(test, &ctx, 700, 200));
+	KUNIT_EXPECT_TRUE(test, test_bit(haptic_deep_keycode, key->key));
+	KUNIT_EXPECT_FALSE(test, magicmouse_test_hold(test, &ctx, 700, 0));
+	KUNIT_EXPECT_FALSE(test, test_bit(haptic_deep_keycode, key->key));
+
+	KUNIT_EXPECT_EQ(test, ctx.presses, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.releases, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.deep_presses, 2U);
+}
+
 static void test_resting_palm_never_clicks(struct kunit *test)
 {
 	struct magicmouse_press_test ctx;
@@ -4919,6 +4978,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_BUILTIN(CONFIG_HID_APPLE_MTP_HAPTIC)
 	KUNIT_CASE(test_hard_press_keeps_drag),
 	KUNIT_CASE(test_hard_press_single_force_click),
+	KUNIT_CASE(test_force_click_leaves_drag_alone),
 	KUNIT_CASE(test_resting_palm_never_clicks),
 	KUNIT_CASE(test_palm_during_held_click),
 	KUNIT_CASE(test_held_click_confirmed_palm),

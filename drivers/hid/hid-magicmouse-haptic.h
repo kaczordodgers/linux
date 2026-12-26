@@ -277,6 +277,8 @@ struct magicmouse_force_state {
 	bool deep_down;
 	bool collective;
 	bool deferred_release;
+	/* The held click has moved: it is a drag until it is released. */
+	bool dragging;
 	/* Slots of the contacts whose force started the click, until they lift. */
 	u16 click_slots;
 };
@@ -300,6 +302,7 @@ static inline void magicmouse_force_reset(struct magicmouse_force_state *st)
 	st->deep_down = false;
 	st->collective = false;
 	st->deferred_release = false;
+	st->dragging = false;
 	/* Resume can reset this while a report reads it. */
 	WRITE_ONCE(st->click_slots, 0);
 }
@@ -349,6 +352,9 @@ static inline u32 magicmouse_force_filter_step(u32 prev, u32 raw)
  * four-finger clicks work even with a resting finger, while light multi-finger
  * taps and swipes do not accumulate across three or more fingers into an
  * accidental click or deep click.
+ *
+ * Stage 2 neither starts nor ends while the click drags. Its key comes from a
+ * keyboard, and a compositor may end a drag on any key event.
  */
 static inline enum magicmouse_click_event
 magicmouse_haptic_force_step(struct magicmouse_force_state *st,
@@ -410,6 +416,7 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 		min_t(u16, deep_release_thr, deep_thr - 1) : 0;
 
 	if (!st->button_down) {
+		st->dragging = false;
 		if (!sample->active_fingers)
 			return MAGICMOUSE_CLICK_NONE;
 		/*
@@ -461,11 +468,12 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 		return MAGICMOUSE_CLICK_NONE;
 
 	if (!st->deep_down) {
-		if (deep_thr && st->filt_max >= deep_thr) {
+		if (deep_thr && !st->dragging && st->filt_max >= deep_thr) {
 			st->deep_down = true;
 			return MAGICMOUSE_CLICK_DEEP_PRESS;
 		}
-	} else if (!deep_thr || st->filt_max <= eff_deep_release_thr) {
+	} else if (!deep_thr ||
+		   (!st->dragging && st->filt_max <= eff_deep_release_thr)) {
 		st->deep_down = false;
 		return MAGICMOUSE_CLICK_DEEP_RELEASE;
 	}
@@ -548,6 +556,7 @@ struct magicmouse_haptic_motion {
 	u32 stationary_pressure;
 	u16 active_mask;
 	u8 prev_count;
+	bool travelled;
 	s32 prev_x[MAGICMOUSE_HAPTIC_MAX_SLOTS];
 	s32 prev_y[MAGICMOUSE_HAPTIC_MAX_SLOTS];
 	s32 origin_x[MAGICMOUSE_HAPTIC_MAX_SLOTS];
@@ -581,6 +590,7 @@ magicmouse_haptic_motion_reanchor(struct magicmouse_haptic_motion *state)
 		}
 	}
 
+	state->travelled = false;
 	state->single_boost_permille = 0;
 	state->single_peak_boost = 0;
 	state->single_decay_start_ns = 0;
@@ -714,6 +724,9 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 
 		state->prev_x[c->slot] = c->x;
 		state->prev_y[c->slot] = c->y;
+
+		if (travel_10um >= MAGICMOUSE_MOTION_TRAVEL_MIN_10UM)
+			state->travelled = true;
 
 		if (speed_mm_s > max_raw_speed)
 			max_raw_speed = speed_mm_s;
