@@ -6166,12 +6166,38 @@ mod tests {
         use kernel::time::Delta;
         use vm::OpenPairStep::{self, *};
         let ms = Delta::from_millis;
-        let step = |pool, since| OpenPairStep::new(pool, ms(since), fw::WARM_POOL_IDLE);
+        let step = |pool, since| OpenPairStep::new(pool, ms(since), None, fw::WARM_POOL_IDLE);
         eqs!(step(false, 60_000) => Skip, step(true, 0) => Wait(ms(30_000)),
             step(true, 29_999) => Wait(ms(1)), step(true, 30_000) => Trim,
             Skip.earliest(Skip) => Skip, Skip.earliest(Wait(ms(7))) => Wait(ms(7)),
             Wait(ms(7)).earliest(Skip) => Wait(ms(7)),
             Wait(ms(7)).earliest(Wait(ms(3))) => Wait(ms(3)));
+    }
+
+    /// A blinking text cursor draws every 600 ms for ever. After one burst its pool must not stay
+    /// at the size of the burst, but it must outlast the pause between two scrolls, also under
+    /// memory pressure.
+    #[test] fn test_classic_grown_pool_of_drawing_vm() {
+        use kernel::time::Delta;
+        use vm::{classic_render_needs_growth as needs, OpenPairStep::{self, *}};
+        let ms = Delta::from_millis;
+        let step = |submit, needed| {
+            OpenPairStep::new(true, ms(submit), Some(ms(needed)), fw::WARM_POOL_IDLE)
+        };
+        let pressed = |submit, needed| {
+            OpenPairStep::new(true, ms(submit), Some(ms(needed)), fw::CLASSIC_RENDER_TRIM_IDLE)
+        };
+        eqs!(step(0, 0) => Wait(ms(30_000)), step(600, 40_000) => Wait(ms(29_400)),
+            step(600, 119_000) => Wait(ms(1_000)), step(600, 120_000) => Trim,
+            // Pressure does not shorten the wait of a VM that draws, only of one that stopped.
+            pressed(600, 5_000) => Wait(ms(4_400)), pressed(600, 40_000) => Wait(ms(4_400)),
+            pressed(600, 119_000) => Wait(ms(1_000)), pressed(600, 120_000) => Trim,
+            pressed(5_000, 5_000) => Trim, step(30_000, 30_000) => Trim,
+            // A pool that has not grown stays while the VM draws.
+            OpenPairStep::new(true, ms(600), None, fw::WARM_POOL_IDLE) => Wait(ms(29_400)),
+            OpenPairStep::new(false, ms(600), Some(ms(90_000)), fw::WARM_POOL_IDLE) => Skip);
+        // The same limits as the growth itself: 4 pass slots and 2 renders in flight fit.
+        checks!(!needs(0, 1), !needs(0, 4), !needs(2, 4), needs(0, 5), needs(3, 4), needs(1, 9));
     }
 
     #[test] fn test_classic_hold_idle_pair() {

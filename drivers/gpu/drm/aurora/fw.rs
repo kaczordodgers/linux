@@ -514,6 +514,10 @@ pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 /// does the pool of a pair that an open VM still holds.
 pub(crate) const WARM_POOL_IDLE: Delta = Delta::from_millis(30_000);
 pub(crate) const CLASSIC_RENDER_TRIM_IDLE: Delta = Delta::from_millis(5000);
+/// How long a VM that still draws keeps a grown render pool that no render needs. Longer than a
+/// pause between two scrolls, because the next burst has to grow the pool again. Memory pressure
+/// does not shorten it: reclaim asks often, and each time the program would pay for it.
+pub(crate) const CLASSIC_GROWN_POOL_IDLE: Delta = Delta::from_millis(120_000);
 
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 const _: () = {

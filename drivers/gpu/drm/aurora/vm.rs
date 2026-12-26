@@ -26,7 +26,7 @@ use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, ClassicRenderPipe, Firmware, FwObj, ProgressWatch,
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
-    CL_USER_STAMP_OFF,
+    CL_USER_STAMP_OFF, CLASSIC_GROWN_POOL_IDLE,
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
@@ -190,6 +190,13 @@ pub(crate) const fn classic_render_target_slots(current: usize, demand: usize) -
         target = if next > cap { cap } else { next };
     }
     target
+}
+
+/// Whether a render with `in_flight` others before it uses more than a new pool has: `demand` pass
+/// slots, or the larger PB heap.
+pub(crate) const fn classic_render_needs_growth(in_flight: usize, demand: usize) -> bool {
+    let slots = classic_render_target_slots(0, demand);
+    slots > CLASSIC_RENDER_INITIAL_SLOTS || classic_pb_target_tier(in_flight, slots) > 0
 }
 
 /// Shmem bytes of one VM's Classic compute pool for a given seed count, preemption buffer,
@@ -582,13 +589,24 @@ pub(crate) enum OpenPairStep {
 }
 
 impl OpenPairStep {
-    pub(crate) fn new(has_pool: bool, since_submit: Delta, idle: Delta) -> Self {
+    /// A pool goes once its VM has submitted nothing for `idle`. `since_needed` is how long ago the
+    /// VM last needed a grown pool, or `None` if its pool has not grown. A grown pool also goes
+    /// from a VM that still draws, once nothing needed its size for `CLASSIC_GROWN_POOL_IDLE`,
+    /// whatever `idle` is: the next render builds a small one.
+    pub(crate) fn new(
+        has_pool: bool, since_submit: Delta, since_needed: Option<Delta>, idle: Delta,
+    ) -> Self {
         if !has_pool {
-            Self::Skip
-        } else if since_submit < idle {
-            Self::Wait(idle - since_submit)
-        } else {
-            Self::Trim
+            return Self::Skip;
+        }
+        if since_submit >= idle {
+            return Self::Trim;
+        }
+        let left = idle - since_submit;
+        match since_needed {
+            Some(needed) if needed >= CLASSIC_GROWN_POOL_IDLE => Self::Trim,
+            Some(needed) => Self::Wait(left.min(CLASSIC_GROWN_POOL_IDLE - needed)),
+            None => Self::Wait(left),
         }
     }
 
@@ -648,6 +666,11 @@ impl ClassicRenderPool {
 
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    fn has_grown(&self) -> bool {
+        self.slots.len() > CLASSIC_RENDER_INITIAL_SLOTS
+            || self.pb_mapped_blocks.load(Ordering::Acquire) > PB_HEAP_BLOCKS
     }
 
     fn pb_mgr_ext_for_blocks(&self, blocks: u32) -> Option<&FwObj> {
@@ -2316,6 +2339,8 @@ pub(crate) struct Vm {
     active_queues: AtomicU32,
     residency: Residency,
     last_submit: AtomicU64,
+    /// When a render last needed a grown Classic render pool, in timer ticks.
+    classic_growth_needed: AtomicU64,
     ledger: Arc<gem::Ledger>,
     file_mem: Arc<gem::FileMem>,
     quarantined: AtomicBool,
@@ -2466,6 +2491,7 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 residency: Residency::new(),
                 last_submit: AtomicU64::new(0),
+                classic_growth_needed: AtomicU64::new(0),
                 ledger: ledger.clone(),
                 file_mem: file_mem.clone(),
                 quarantined: AtomicBool::new(false),
@@ -3195,40 +3221,49 @@ impl Vm {
         }
     }
 
-    /// Frees the pool of this VM's render pair once the VM has submitted nothing for `idle`. The
-    /// VM keeps the pair, so its next render only builds a new pool and never waits for a pair.
+    /// Frees the pool of this VM's render pair once the VM has submitted nothing for `idle`, or
+    /// once the pool has been larger than its renders need for `CLASSIC_GROWN_POOL_IDLE` and the
+    /// VM pauses. The VM keeps the pair, so its next render only builds a new pool and never waits
+    /// for a pair.
     pub(crate) fn trim_idle_classic_render(
         &self, idle: Delta, drained: impl FnOnce(u32) -> bool,
     ) -> OpenPairStep {
-        let has_pool = match self.classic_render_pipe.try_lock() {
+        let (has_pool, grown) = match self.classic_render_pipe.try_lock() {
             /* The preparation has the pair and may have armed the work before this run. */
             Some(pipe) if pipe.is_none()
                 && self.classic_render_preparing.load(Ordering::Acquire) =>
             {
                 return OpenPairStep::Wait(idle);
             }
-            Some(pipe) => pipe.as_ref().is_some_and(|st| st.pipe.pool.is_some()),
+            Some(pipe) => {
+                let pool = pipe.as_ref().and_then(|st| st.pipe.pool.as_deref());
+                (pool.is_some(), pool.is_some_and(ClassicRenderPool::has_grown))
+            }
             None => return OpenPairStep::Wait(idle),
         };
-        let since_submit = shim::counter_to_ns(
-            shim::timer_counter().saturating_sub(self.last_submit.load(Ordering::Relaxed)),
-            shim::timer_freq(),
-        );
-        let step = OpenPairStep::new(has_pool, Delta::from_nanos(since_submit as i64), idle);
+        let since = |ticks: &AtomicU64| {
+            let ticks = shim::timer_counter().saturating_sub(ticks.load(Ordering::Relaxed));
+            Delta::from_nanos(shim::counter_to_ns(ticks, shim::timer_freq()) as i64)
+        };
+        let since_submit = since(&self.last_submit);
+        let since_needed = grown.then(|| since(&self.classic_growth_needed));
+        let step = OpenPairStep::new(has_pool, since_submit, since_needed, idle);
         if step != OpenPairStep::Trim {
             return step;
         }
+        /* A VM that still draws pauses only between frames: look again sooner. */
+        let retry = if since_submit < idle { crate::fw::CLASSIC_RENDER_TRIM_IDLE } else { idle };
         let held = {
-            let Some(_inner) = self.inner.try_lock() else { return OpenPairStep::Wait(idle) };
+            let Some(_inner) = self.inner.try_lock() else { return OpenPairStep::Wait(retry) };
             hold_idle_pair(&self.residency, &self.classic_render_prep, || {
                 self.idle_reclaim_eligible(drained)
             })
         };
-        let Some(_prep) = held else { return OpenPairStep::Wait(idle) };
+        let Some(_prep) = held else { return OpenPairStep::Wait(retry) };
         let pool = {
             /* Only try: a submit that has this lock can be waiting at the kick gate, held here. */
             let Some(mut pipe) = self.classic_render_pipe.try_lock() else {
-                return OpenPairStep::Wait(idle);
+                return OpenPairStep::Wait(retry);
             };
             /* The last queue can have closed meanwhile. A pair it quarantined stays mapped. */
             let Some(st) = (*pipe).as_mut() else { return OpenPairStep::Skip };
@@ -3239,7 +3274,7 @@ impl Vm {
                 || st.fw.stopped()
                 || !Self::classic_render_idle(st)
             {
-                return OpenPairStep::Wait(idle);
+                return OpenPairStep::Wait(retry);
             }
             /* A long render can have ended just now: keep the quiet time of a returned pair. */
             let quiet = crate::fence::now_ns().saturating_sub(st.stamp_slot.retired_at_ns());
@@ -4750,7 +4785,13 @@ impl Vm {
         })
     }
 
+    fn note_classic_growth_needed(&self) {
+        self.classic_growth_needed.store(shim::timer_counter(), Ordering::Relaxed);
+    }
+
     fn note_classic_leased(&self) {
+        /* The pair can come with a PB heap that another VM grew. */
+        self.note_classic_growth_needed();
         let mut c = self.classic_render_claim.lock();
         c.leased = true;
         drop(c.kept.take());
@@ -4889,6 +4930,9 @@ impl Vm {
             // Grow one step ahead when renders are already pipelining so the next kick avoids
             // spinning on the last occupied pass slot before slot 0 retires.
             let demand = in_flight.saturating_add(min_slots).saturating_add(usize::from(in_flight > 0));
+            if classic_render_needs_growth(in_flight, demand) {
+                self.note_classic_growth_needed();
+            }
             let target = classic_render_target_slots(old_len, demand);
             let pb_mapped = rp.pb_mapped_blocks.load(Ordering::Acquire);
             (old_len, target, in_flight, pb_mapped, rp.is_g15_abi, rp.ct_meta_cap, rp.uma_seeds)
