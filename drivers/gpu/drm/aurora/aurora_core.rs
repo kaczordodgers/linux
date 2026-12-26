@@ -8437,7 +8437,7 @@ mod tests {
     }
     #[test]
     fn test_render_object_ids() {
-        let g = ok!(cmd::render_graph_object());
+        let g = cmd::render_graph_object();
         let ((ta, fs), (ta2, fs2)) =
             (ok!(cmd::render_object_ids(g)), ok!(cmd::render_object_ids(g)));
         eqs!(
@@ -8445,6 +8445,21 @@ mod tests {
             ta & 0xffff_ffff => (fs & 0xffff_ffff) + 1, ta2 => fs2 + 1,
         );
         checks!((fs & 0xffff_ffff) > u64::from(g), fs2 > ta, cmd::render_object_ids(0).is_none());
+    }
+    #[test]
+    fn test_render_object_ids_start_again() {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        const MAX: u32 = u32::MAX;
+        for (old, count, graph, first, next) in [
+            (1, 1, 0, 1, 2), (7, 2, 1, 7, 9), (MAX - 2, 2, 9, MAX - 2, MAX),
+            (MAX - 1, 2, 9, 1, 3), (MAX, 2, 9, 1, 3), (MAX - 1, 1, 0, MAX - 1, MAX),
+            (MAX, 1, 0, 1, 2), (MAX, 2, 1, 2, 4), (MAX, 2, 2, 3, 5), (5, 2, 5, 6, 8),
+            (MAX - 3, 2, MAX - 2, 1, 3),
+        ] {
+            let objects = AtomicU32::new(old);
+            eqs!(cmd::reserve_objects(&objects, count, graph) => first,
+                objects.load(Relaxed) => next);
+        }
     }
     #[test]
     fn test_wn_share_rule() {

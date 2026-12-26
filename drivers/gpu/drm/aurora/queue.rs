@@ -6209,7 +6209,7 @@ impl SksmRenderGraph {
         let (desc_gva, desc_bytes) = lay.range(RendObj::Descriptors);
         let per_render_meta = (pb_layout.wide_render_pool || is_v26b123) && !is_hal400;
         let pb_bytes = pb_layout.bytes();
-        let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
+        let obj_pred = cmd::render_graph_object();
         let pb_token = fw.next_pb_token();
         let registered_sleep_epoch = fw.sleep_epoch();
         let fw_ref: &Firmware = fw;
@@ -11249,7 +11249,7 @@ impl Queue {
             (None, Some(share)) => WnTurn::Shared(share),
             (None, None) => return Err(ENODEV),
         };
-        let (ta_ids, fs_ids) = cmd::render_object_ids(sr.obj_pred).ok_or(EOVERFLOW)?;
+        let (ta_ids, fs_ids) = cmd::render_object_ids(sr.obj_pred).ok_or(EINVAL)?;
         let sk_room = room.as_mut().ok_or(ENODEV)?;
         let is_m5 = sr.is_m5;
         let is_v26b123 = sr.is_v26b123;

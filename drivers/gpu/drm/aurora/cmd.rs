@@ -2026,26 +2026,28 @@ pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
 
 static OBJECTS: AtomicU32 = AtomicU32::new(1);
 
-fn reserve_objects(count: u32) -> Option<u32> {
-    let mut old = OBJECTS.load(Ordering::Acquire);
+/// Takes `count` consecutive object IDs from `objects` and returns the first. None of them is 0 or
+/// `graph`. When the counter is used up, it starts again at 1.
+pub(crate) fn reserve_objects(objects: &AtomicU32, count: u32, graph: u32) -> u32 {
+    let fit = |id: u32| if id.checked_add(count).is_some() { id } else { 1 };
+    let mut old = objects.load(Ordering::Acquire);
     loop {
-        let next = old.checked_add(count)?;
-        match OBJECTS.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(old),
+        let mut first = fit(old);
+        if (first..first + count).contains(&graph) { first = fit(graph + 1); }
+        match objects.compare_exchange_weak(
+            old, first + count, Ordering::AcqRel, Ordering::Acquire,
+        ) {
+            Ok(_) => return first,
             Err(current) => old = current,
         }
     }
 }
 
-pub(crate) fn render_graph_object() -> Option<u32> {
-    reserve_objects(1).filter(|&id| id != 0)
-}
+pub(crate) fn render_graph_object() -> u32 { reserve_objects(&OBJECTS, 1, 0) }
 
 pub(crate) fn render_object_ids(predecessor: u32) -> Option<(u64, u64)> {
-    let fragment = reserve_objects(2)?;
-    if predecessor == 0 || fragment == 0 {
-        return None;
-    }
+    if predecessor == 0 { return None; }
+    let fragment = reserve_objects(&OBJECTS, 2, predecessor);
     let word = |current: u32| (u64::from(predecessor) << 32) | u64::from(current);
     Some((word(fragment + 1), word(fragment)))
 }
