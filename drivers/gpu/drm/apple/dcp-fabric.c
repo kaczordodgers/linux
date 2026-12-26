@@ -371,7 +371,8 @@ void dcp_bind_connector(struct apple_dcp *dcp,
 	WRITE_ONCE(dcp->scaling_mode,
 		   (connector && connector->base.scaling_mode_property) ?
 		   READ_ONCE(connector->scaling_mode) :
-		   dcp_default_scaling_mode(dcp->fixed_connector_type));
+		   dcp_default_scaling_mode(connector ? connector->base.connector_type :
+						      dcp->fixed_connector_type));
 }
 
 /* A desktop external processor on firmware 27: T6041's, or the J773g's T8132 one. */

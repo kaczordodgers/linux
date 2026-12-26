@@ -2646,8 +2646,7 @@ static int apple_connector_get_modes(struct drm_connector *connector)
 {
 	int published = dcp_get_modes(connector);
 
-	if (published > 0 && connector->scaling_mode_property &&
-	    !to_apple_connector(connector)->probe_max_y)
+	if (published > 0 && !to_apple_connector(connector)->probe_max_y)
 		published += dcp_add_scaled_modes(connector);
 	return published;
 }
@@ -2921,6 +2920,13 @@ static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 	return apple_connector_attach_underscan(connector);
 }
 
+static int apple_connector_attach_scaling(struct drm_connector *connector)
+{
+	if (dcp_ext_hidpi_output(connector->connector_type))
+		return apple_connector_attach_underscan(connector);
+	return apple_connector_attach_scaling_mode(connector);
+}
+
 static int apple_connector_create(struct drm_device *drm,
 				  struct platform_device *dcp,
 				  struct apple_crtc *crtc,
@@ -2978,7 +2984,7 @@ static int apple_connector_create(struct drm_device *drm,
 		}
 	}
 	if (dcp_pdev_scaling_supported(dcp)) {
-		ret = apple_connector_attach_scaling_mode(&connector->base);
+		ret = apple_connector_attach_scaling(&connector->base);
 		if (ret)
 			goto err_cleanup;
 	}
@@ -3443,7 +3449,7 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		}
 		if (apple_typec_port_scaling_supported(dcp, num_dcp, pipeline,
 						       port_idx)) {
-			ret = apple_connector_attach_scaling_mode(&connector->base);
+			ret = apple_connector_attach_scaling(&connector->base);
 			if (ret)
 				return ret;
 		}

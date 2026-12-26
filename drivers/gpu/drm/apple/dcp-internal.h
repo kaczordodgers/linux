@@ -2973,9 +2973,18 @@ static inline void dcp_note_swap_complete(struct apple_dcp *dcp, u32 swap_id, bo
 	atomic_inc(&dcp->shown_swaps);
 }
 
+extern bool dcp_ext_hidpi;
+
+/* An external output that scales by ext_hidpi, without a property. */
+static inline bool dcp_ext_hidpi_output(int connector_type)
+{
+	return dcp_ext_hidpi && connector_type != DRM_MODE_CONNECTOR_eDP;
+}
+
 static inline u8 dcp_default_scaling_mode(int connector_type)
 {
-	return connector_type == DRM_MODE_CONNECTOR_eDP ?
+	return connector_type == DRM_MODE_CONNECTOR_eDP ||
+	       dcp_ext_hidpi_output(connector_type) ?
 	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
 }
 
@@ -3046,12 +3055,21 @@ static inline u32 dcp_scale_pipe_width(const struct apple_dcp *dcp)
 	return w;
 }
 
+void dcp_ext_hidpi_limit(const struct apple_dcp *dcp,
+			 const struct drm_display_mode *phys,
+			 struct dcp_scale_limits *lim);
+
 static inline struct dcp_scale_limits
 dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
 			  const struct drm_display_mode *phys)
 {
-	return dcp_scale_limits_init(dcp_scale_pipe_width(dcp),
-				     phys->hdisplay, phys->vdisplay);
+	struct dcp_scale_limits lim =
+		dcp_scale_limits_init(dcp_scale_pipe_width(dcp),
+				      phys->hdisplay, phys->vdisplay);
+
+	if (dcp_ext_hidpi)
+		dcp_ext_hidpi_limit(dcp, phys, &lim);
+	return lim;
 }
 
 int dcpext_verify_memory(struct apple_dcp *dcp);

@@ -144,6 +144,56 @@ static void scale_limits_derivation(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, lim.max_src_pixels, 8192ULL * 4608ULL);
 }
 
+/* The source an external pipe reads: within its width, active rate and clock. */
+static void scale_src_rate(struct kunit *test)
+{
+	static const struct {
+		u32 w, h, hz, khz, n;
+	} t[] = {
+		{ 3440, 1440, 75, 397980, 5 },	/* all but 2x, 6880 wide */
+		{ 3840, 2160, 60, 594000, 4 },	/* up to 5760x3240 */
+		{ 3840, 2160, 120, 1188000, 1 },	/* only the smaller one */
+	};
+	const u32 active = 1274019840, max_khz = 1438000;
+	struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES];
+	struct dcp_scale_limits lim;
+	unsigned int i, j, n;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		lim = dcp_scale_limits_init(6144, t[i].w, t[i].h);
+		dcp_scale_limit_src_rate(&lim, t[i].w, t[i].h, t[i].hz, t[i].khz,
+					 active, max_khz);
+		n = dcp_scale_synth_hidpi_dims(t[i].w, t[i].h, DRM_MODE_SCALE_ASPECT,
+					       &lim, dims, ARRAY_SIZE(dims));
+		KUNIT_EXPECT_EQ(test, n, t[i].n);
+		for (j = 0; j < n; j++) {
+			KUNIT_EXPECT_TRUE(test, dims[j].w <= 6144U);
+			KUNIT_EXPECT_TRUE(test, (u64)dims[j].w * dims[j].h * t[i].hz <= active);
+		}
+	}
+
+	/* A lower clock, as from a provider that nothing raises. */
+	lim = dcp_scale_limits_init(6144, 3440, 1440);
+	dcp_scale_limit_src_rate(&lim, 3440, 1440, 75, 397980, active, 720000);
+	KUNIT_EXPECT_TRUE(test, dcp_scale_mode_supported(4588, 1920, 3440, 1440,
+							 DRM_MODE_SCALE_ASPECT, &lim));
+	KUNIT_EXPECT_FALSE(test, dcp_scale_mode_supported(5160, 2160, 3440, 1440,
+							  DRM_MODE_SCALE_ASPECT, &lim));
+
+	/* Nothing reported, or no refresh rate: the display's own size and no more. */
+	for (i = 0; i < 3; i++) {
+		lim = dcp_scale_limits_init(6144, 3440, 1440);
+		dcp_scale_limit_src_rate(&lim, 3440, 1440, i == 2 ? 0 : 75, 397980,
+					 i == 0 ? 0 : active, i == 1 ? 0 : max_khz);
+		KUNIT_EXPECT_EQ(test, lim.max_src_pixels, 3440ULL * 1440);
+	}
+
+	/* A timing beyond one pipe keeps its own size. */
+	lim = dcp_scale_limits_init(6144, 7680, 4320);
+	dcp_scale_limit_src_rate(&lim, 7680, 4320, 60, 2376000, active, max_khz);
+	KUNIT_EXPECT_EQ(test, lim.max_src_pixels, 7680ULL * 4320);
+}
+
 static void scale_viewport_modes_and_snap(struct kunit *test)
 {
 	struct dcp_scale_viewport vp = {};
@@ -864,6 +914,7 @@ static void scale_cursor_rects(struct kunit *test)
 
 static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_limits_derivation),
+	KUNIT_CASE(scale_src_rate),
 	KUNIT_CASE(scale_viewport_modes_and_snap),
 	KUNIT_CASE(scale_plane_rect_mapping),
 	KUNIT_CASE(scale_hw_rect_boundaries),

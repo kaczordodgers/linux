@@ -859,6 +859,18 @@ module_param(unstable_edid, bool, 0644);
 MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");
 
 /*
+ * Offer the built-in panel's extra modes (dcp_add_scaled_modes()) on external
+ * displays too: larger pictures that the display processor shrinks to the
+ * display's own timing, for a sharp desktop at a fractional size. Such a
+ * display gets no "scaling mode" property: Mutter would add modes of its own
+ * and KWin would set it back to None. Read when the connectors are made.
+ */
+bool dcp_ext_hidpi;
+module_param_named(ext_hidpi, dcp_ext_hidpi, bool, 0444);
+MODULE_PARM_DESC(ext_hidpi,
+		 "External displays: offer scaled HiDPI modes, as on the built-in panel (default: off)");
+
+/*
  * T6041 (M4 Pro/Max) external display processors, whose nodes the boot
  * environment enables before the module loads.  t6041_dcpext=0 keeps them
  * out of the display's DRM device and off the hardware.

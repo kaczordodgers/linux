@@ -5573,6 +5573,38 @@ static unsigned int dcp_connector_scaling_mode(struct drm_connector *connector,
 	return dcp ? READ_ONCE(dcp->scaling_mode) : DRM_MODE_SCALE_NONE;
 }
 
+/*
+ * With ext_hidpi, keep the source on an external display within what the
+ * firmware reports for one pipe and what its provider clock scans (see
+ * dcp_mode_beyond_provider_clock()).
+ */
+void dcp_ext_hidpi_limit(const struct apple_dcp *dcp,
+			 const struct drm_display_mode *phys,
+			 struct dcp_scale_limits *lim)
+{
+	u32 active_rate = 0, max_khz = 0;
+	unsigned int i;
+
+	/* The panel's pipe may serve a Type-C display while the lid is closed. */
+	if (dcp->connector_type == DRM_MODE_CONNECTOR_eDP)
+		return;
+	for (i = 0; i < ARRAY_SIZE(dcp->dptxport); i++) {
+		active_rate = max(active_rate, READ_ONCE(dcp->dptxport[i].caps.active_rate));
+		max_khz = max(max_khz, READ_ONCE(dcp->dptxport[i].caps.total_rate) / 1000);
+	}
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
+	    dcp->firmware_clocks && dcp->firmware_clocks[0].clk) {
+		unsigned long rate = clk_get_rate(dcp->firmware_clocks[0].clk);
+
+		if (dcp_provider_clock_limits(max_khz, rate,
+					      READ_ONCE(dcp->pmp_display_acked)))
+			max_khz = rate / 500;
+	}
+	dcp_scale_limit_src_rate(lim, phys->hdisplay, phys->vdisplay,
+				 drm_mode_vrefresh(phys), phys->clock,
+				 active_rate, max_khz);
+}
+
 int dcp_add_scaled_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -7792,7 +7824,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 			return MODE_CLOCK_HIGH;
 		return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 	}
-	if (connector->scaling_mode_property && dcp_scaling_supported(dcp)) {
+	if (dcp_scaling_supported(dcp)) {
 		unsigned int scaling_mode = dcp_connector_scaling_mode(connector, dcp);
 
 		if (scaling_mode != DRM_MODE_SCALE_NONE &&

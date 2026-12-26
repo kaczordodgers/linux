@@ -93,6 +93,32 @@ dcp_scale_limits_init(u32 pipe_w, u32 phys_w, u32 phys_h)
 					  .max_src_pixels = max_px };
 }
 
+/*
+ * Limit the source to the pixels one pipe reads in time for a display of
+ * @phys_w x @phys_h at @vrefresh: @active_rate active pixels per second, and a
+ * pixel clock of @max_khz where the display's own timing takes @phys_khz. The
+ * display's own size always stays; with a rate unknown (0) nothing larger does.
+ */
+static inline void dcp_scale_limit_src_rate(struct dcp_scale_limits *lim,
+					    u32 phys_w, u32 phys_h,
+					    u32 vrefresh, u32 phys_khz,
+					    u32 active_rate, u32 max_khz)
+{
+	u64 phys_px = (u64)phys_w * phys_h;
+	u64 px = 0;
+
+	if (vrefresh && phys_khz) {
+		px = active_rate / vrefresh;
+		/* Blanking doesn't grow with the picture, so this errs low. */
+		if (px > div_u64(phys_px * max_khz, phys_khz))
+			px = div_u64(phys_px * max_khz, phys_khz);
+	}
+	if (px < phys_px)
+		px = phys_px;
+	if (px < lim->max_src_pixels)
+		lim->max_src_pixels = px;
+}
+
 static inline bool dcp_scale_aspect_snaps(u64 fitted, u32 phys)
 {
 	u64 diff;

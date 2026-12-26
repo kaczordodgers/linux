@@ -14,6 +14,7 @@
 #include <linux/unaligned.h>
 
 #include "connector.h"
+#include "dcp-fabric-internal.h"
 #include "dcp-internal.h"
 #include "dcp-scale.h"
 #include "dcp-property.h"
@@ -3162,6 +3163,123 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+static void parser_ext_hidpi_off(void *unused)
+{
+	dcp_ext_hidpi = false;
+}
+
+/* What a probe adds to @connector's modes, which are @phys and nothing else. */
+static int parser_ext_hidpi_added(struct kunit *test, struct apple_connector *connector,
+				  const struct drm_display_mode *phys)
+{
+	struct drm_device *drm = connector->base.dev;
+	struct drm_display_mode *m, *tmp;
+	int added;
+
+	m = drm_mode_duplicate(drm, phys);
+	KUNIT_ASSERT_NOT_NULL(test, m);
+	guard(mutex)(&drm->mode_config.mutex);
+	drm_mode_probed_add(&connector->base, m);
+	added = dcp_add_scaled_modes(&connector->base);
+	list_for_each_entry_safe(m, tmp, &connector->base.probed_modes, head) {
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(m), drm_mode_vrefresh(phys));
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, m), MODE_OK);
+		list_del(&m->head);
+		drm_mode_destroy(drm, m);
+	}
+	return added;
+}
+
+/* ext_hidpi: an external display without a "scaling mode" property scales. */
+static void parser_ext_hidpi(struct kunit *test)
+{
+	struct apple_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct platform_device *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct dcp_display_mode *wide = kunit_kzalloc(test, sizeof(*wide), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct device *kdev = drm_kunit_helper_alloc_device(test);
+	struct drm_display_mode big = {}, twice = {}, phys = {};
+	struct drm_device *drm;
+
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, wide);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, kdev);
+	drm = __drm_kunit_helper_alloc_drm_device(test, kdev, sizeof(*drm), 0,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, parser_ext_hidpi_off, NULL), 0);
+
+	parser_modes_init(dcp);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->iomfb_template_pq = true;
+	dcp->modes_admitted = true;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->dptxport[0].caps = (struct dcp_dptx_caps){
+		.width = 6144, .total_rate = 1438000000, .active_rate = 1274019840,
+	};
+	wide->mode = (struct drm_display_mode){
+		.clock = 397980, .hdisplay = 3440, .hsync_start = 3488,
+		.hsync_end = 3520, .htotal = 3600, .vdisplay = 1440,
+		.vsync_start = 1443, .vsync_end = 1453, .vtotal = 1474,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	dcp->modes = wide;
+	dcp->nr_modes = 1;
+	platform_set_drvdata(pdev, dcp);
+	connector->dcp = pdev;
+	connector->base.dev = drm;
+	connector->base.connector_type = DRM_MODE_CONNECTOR_DisplayPort;
+	INIT_LIST_HEAD(&connector->base.probed_modes);
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&big, &wide->mode, 5120, 2144));
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&twice, &wide->mode, 6880, 2880));
+
+	/* Off, the default: the display's own modes, also on a panel's pipe (lid closed). */
+	KUNIT_EXPECT_FALSE(test, dcp_ext_hidpi_output(DRM_MODE_CONNECTOR_DisplayPort));
+	dcp_bind_connector(dcp, connector);
+	KUNIT_EXPECT_EQ(test, dcp->scaling_mode, DRM_MODE_SCALE_NONE);
+	KUNIT_EXPECT_EQ(test, parser_ext_hidpi_added(test, connector, &wide->mode), 0);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &big), MODE_BAD);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+	dcp_bind_connector(dcp, connector);
+	KUNIT_EXPECT_EQ(test, dcp->scaling_mode, DRM_MODE_SCALE_NONE);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+
+	/* On: 0.8x to 1.67x, and a client's own 5120x2144, all on the display's timing. */
+	dcp_ext_hidpi = true;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_hidpi_output(DRM_MODE_CONNECTOR_DisplayPort));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_hidpi_output(DRM_MODE_CONNECTOR_HDMIA));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_hidpi_output(DRM_MODE_CONNECTOR_eDP));
+	dcp_bind_connector(dcp, connector);
+	KUNIT_EXPECT_EQ(test, dcp->scaling_mode, DRM_MODE_SCALE_ASPECT);
+	KUNIT_EXPECT_EQ(test, parser_ext_hidpi_added(test, connector, &wide->mode), 5);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &big), MODE_OK);
+	KUNIT_ASSERT_TRUE(test, dcp_resolve_phys_mode(dcp, &big, dcp->scaling_mode, &phys));
+	KUNIT_EXPECT_TRUE(test, drm_mode_equal(&phys, &wide->mode));
+	/* 2x is wider than the pipe. */
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &twice), MODE_BAD);
+
+	/* A pipe with a quarter of the rate, and one that reports nothing: nothing larger. */
+	dcp->dptxport[0].caps.active_rate /= 4;
+	KUNIT_EXPECT_EQ(test, parser_ext_hidpi_added(test, connector, &wide->mode), 1);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &big), MODE_BAD);
+	memset(&dcp->dptxport[0].caps, 0, sizeof(dcp->dptxport[0].caps));
+	KUNIT_EXPECT_EQ(test, parser_ext_hidpi_added(test, connector, &wide->mode), 1);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &big), MODE_BAD);
+
+	/* A pipe that shows full frames only never scales. */
+	dcp->hw.single_full_frame = true;
+	KUNIT_EXPECT_EQ(test, parser_ext_hidpi_added(test, connector, &wide->mode), 0);
+
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
 static void parser_resolve_phys_mode_policy(struct kunit *test)
 {
 	struct dcp_display_mode *ext_modes = kunit_kcalloc(test, 4, sizeof(*ext_modes), GFP_KERNEL);
@@ -3971,6 +4089,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_beyond_link),
 	KUNIT_CASE(parser_unsafe_preferred_offered),
 	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
+	KUNIT_CASE(parser_ext_hidpi),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	KUNIT_CASE(parser_scaling_mode_mask),
 	{}
