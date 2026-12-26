@@ -1440,6 +1440,20 @@ fn pcm_hw() -> bindings::snd_pcm_hardware {
     }
 }
 
+/// `hw`, as refined by the DMA channel, as a stream offers it: narrowed to
+/// `formats`, and without pause and resume.
+///
+/// ALSA sends no STOP when it prepares a suspended stream again, so a
+/// transfer that the suspend only paused stays current in the ADMAC, and the
+/// next START queues behind it forever. Without the pause flag the suspend
+/// terminates the transfer. The jack's and the speaker's slots also line up
+/// only when prepare starts a fresh serializer.
+fn stream_hw(mut hw: bindings::snd_pcm_hardware, formats: u64) -> bindings::snd_pcm_hardware {
+    hw.formats &= formats;
+    hw.info &= !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
+    hw
+}
+
 /// Sets up a dmaengine substream on `chan`: a managed buffer on the DMA
 /// device (once per substream), `hw` refined by the channel and narrowed to
 /// `formats`, then the dmaengine runtime. On failure the channel is still
@@ -1476,8 +1490,7 @@ unsafe fn dmaengine_open(
             );
         }
         if ret == 0 {
-            hw.formats &= formats;
-            (*(*substream).runtime).hw = hw;
+            (*(*substream).runtime).hw = stream_hw(hw, formats);
             ret = bindings::snd_dmaengine_pcm_open(substream, chan);
         }
         ret
@@ -1599,14 +1612,6 @@ unsafe extern "C" fn asoc_pcm_open(
     if ret < 0 {
         // SAFETY: the open failed, so the channel is still ours.
         unsafe { bindings::dma_release_channel(chan) };
-    } else if fe == 1 && playback && data.sense_ring.is_some() {
-        // The playback slots line up only when prepare starts a fresh
-        // serializer: a paused DMA restarted mid-frame would shift them.
-        // SAFETY: `dmaengine_open` initialized the runtime above.
-        unsafe {
-            (*(*substream).runtime).hw.info &=
-                !(bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME);
-        }
     }
     ret
 }
@@ -2815,6 +2820,21 @@ mod tests {
         ] {
             assert!(!sense_fe_takes(frames, hw, appl, b, 0, 120));
         }
+    }
+
+    #[test]
+    fn streams_offer_no_pause_or_resume() {
+        // What the refinement returns for the ADMAC, which can pause.
+        let pause = bindings::SNDRV_PCM_INFO_PAUSE | bindings::SNDRV_PCM_INFO_RESUME;
+        let mut refined = pcm_hw();
+        refined.info |= pause | bindings::SNDRV_PCM_INFO_BATCH;
+        refined.formats = u64::MAX;
+
+        let hw = stream_hw(refined, FORMATS);
+        assert_eq!(hw.info & pause, 0);
+        // Everything else stays.
+        assert_eq!(hw.info, pcm_hw().info | bindings::SNDRV_PCM_INFO_BATCH);
+        assert_eq!(hw.formats, FORMATS);
     }
 
     #[test]
