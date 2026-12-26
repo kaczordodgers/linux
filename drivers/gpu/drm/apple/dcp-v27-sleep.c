@@ -4177,13 +4177,12 @@ int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	}
 	/* As macOS drains each service endpoint before the idle: what they got, consumed. */
 	dcp_v27_early_services_flush(dcp);
+	/*
+	 * Asked only once, as in dcp_s2r_quiesce(): the firmware may have taken the AP's
+	 * idle and refused its own, and a second AP idle then crashes it ("Invalid AP
+	 * power"). Alive, it can be brought back below.
+	 */
 	ret = apple_rtkit_idle(dcp->rtk);
-	if (ret) {
-		/* Answer what it still has queued, and ask once more. */
-		apple_rtkit_poll(dcp->rtk);
-		msleep(30);
-		ret = apple_rtkit_idle(dcp->rtk);
-	}
 	if (dcp_v27_early_step(e, "idle", ret)) {
 		/* The AP's idle may have taken: on again, so the endpoints answer. */
 		if (apple_rtkit_ap_power(dcp->rtk, true))

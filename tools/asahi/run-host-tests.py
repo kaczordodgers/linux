@@ -1036,6 +1036,9 @@ ASAHI_TESTS = {
                                      'mark-live-crashed', 'skip-idle-undo',
                                      'skip-fixed-hdmi-reconnect', 'skip-dptx-settle',
                                      'separate-dptx-deadlines', 'dptx-wait-ignores-crash'), []),
+    # M3 internal panel on firmware 27.2: a refused RTKit idle is not asked again.
+    'dcp-v27-early-idle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('retry-on-refusal', 'skip-ap-on'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
     'dpavserv-admission-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-cable-wait', 'ignore-generation', 'ignore-cable',
