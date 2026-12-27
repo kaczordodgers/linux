@@ -1387,6 +1387,13 @@ static void cpufreq_policy_free(struct cpufreq_policy *policy)
 		freq_qos_remove_request(&policy->boost_freq_req);
 
 	cpufreq_policy_put_kobj(policy);
+
+	/*
+	 * A policy that failed to come back online still has its cooling
+	 * device. Whoever held a reference could use it until now.
+	 */
+	cpufreq_cooling_unregister(policy->cdev);
+
 	free_cpumask_var(policy->real_cpus);
 	free_cpumask_var(policy->related_cpus);
 	free_cpumask_var(policy->cpus);
