@@ -3156,11 +3156,25 @@ static bool dcp_t8132_port_held_locked(struct apple_dcp *dcp)
  * nothing of this release. Under hpd_mutex, as the hold is taken: of the
  * release that takes it and the work its answer queues, whichever runs
  * last sees the answer.
+ *
+ * A release that timed out on a live link takes no hold and leaves the port
+ * connected (release_timed_out). Its late answer ends that in the same way:
+ * the port is not connected any more, and the next connect requests the
+ * display again.
  */
 static void dcp_t8132_settle_locked(struct apple_dcp *dcp)
 {
 	enum afk_ticket_state state = READ_ONCE(dcp->t8132_release.state);
+	struct dptx_port *dptx = &dcp->dptxport[0];
 
+	if (dcp_t8132_fw27(dcp) && dptx->release_timed_out &&
+	    (state == AFK_TICKET_DONE || state == AFK_TICKET_REFUSED)) {
+		dev_info(dcp->dev, "DPTX port 0: the release that timed out is answered late: %s\n",
+			 state == AFK_TICKET_DONE ? "released" : "refused, still owed");
+		dptx->connected = false;
+		dptx->release_timed_out = false;
+		dptx->release_owed = state == AFK_TICKET_REFUSED;
+	}
 	if (!dcp_t8132_port_held_locked(dcp) ||
 	    state == AFK_TICKET_SENT || state == AFK_TICKET_LATE)
 		return;
@@ -3171,6 +3185,25 @@ static void dcp_t8132_settle_locked(struct apple_dcp *dcp)
 		dcp->dptxport[0].release_owed = true;
 	}
 	WRITE_ONCE(dcp->t8132_release_late, false);
+}
+
+/*
+ * Firmware 27: does the release of a T8132 dcpext's port 0 that timed out on
+ * a live link still wait for its answer? Until then the display can be
+ * neither released again nor requested; the answer connects it
+ * (dcp_t8132_port_work()).
+ */
+static bool dcp_t8132_release_unanswered_locked(struct apple_dcp *dcp, u32 port)
+{
+	enum afk_ticket_state state;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (port || !dcp_t8132_fw27(dcp))
+		return false;
+	dcp_t8132_settle_locked(dcp);
+	state = READ_ONCE(dcp->t8132_release.state);
+	return dcp->dptxport[0].release_timed_out &&
+	       (state == AFK_TICKET_SENT || state == AFK_TICKET_LATE);
 }
 
 
@@ -3495,6 +3528,13 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 		goto out_unlock;
 	}
 
+	if (dcp_t8132_release_unanswered_locked(dcp, port)) {
+		dev_info(dcp->dev, "DPTX port %u: its last release is unanswered: connects once it is answered\n",
+			 port);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	if (dcp->dptxport[port].connected) {
 		if (!dcp->dptxport[port].release_timed_out ||
 		    dcp->dptxport[port].release_owed)
@@ -3504,9 +3544,9 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 		 * waits for a new request: release it again and connect anew.
 		 * Not dcp_dptx_release_locked(): a refusal there would clear
 		 * release_timed_out and strand the port. That helper's T8132
-		 * steps are not missed: a T8132 dcpext never gets here, as it
-		 * records no timed-out release on port 0 and never connects
-		 * port 1 (no tiles). This connect redoes the rest
+		 * steps are not missed: a T8132 dcpext's timed-out release of
+		 * port 0 is settled above, and it never connects port 1 (no
+		 * tiles). This connect redoes the rest
 		 * (external_link_ready, the crossbar output).
 		 */
 		dev_info(dcp->dev, "DPTX port %u: its last release timed out, releasing it again\n",
@@ -5012,11 +5052,12 @@ int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 		}
 		/*
 		 * A timed-out release leaves the port held; the next connect
-		 * releases it again, except where a firmware-27 ticket or
-		 * release_owed already follows the release.
+		 * releases it again, except where release_owed already follows
+		 * the release. Where a firmware-27 ticket follows it, its late
+		 * answer decides (dcp_t8132_settle_locked()).
 		 */
 		dcp->dptxport[port].release_timed_out =
-			ret == -ETIMEDOUT && !ticket && !owed;
+			ret == -ETIMEDOUT && !owed;
 		if (ret)
 			return ret;
 		dcp->dptxport[port].connected = false;
@@ -14559,6 +14600,7 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 		guard(mutex)(&dcp->hpd_mutex);
 		WRITE_ONCE(dcp->t8132_release_late, false);
 		dcp->dptxport[0].release_owed = false;
+		dcp->dptxport[0].release_timed_out = false;
 	}
 	return dcp_s2r_ext_rtkit_wake(dcp, control, cycled);
 }

@@ -33,7 +33,10 @@ firmware 27.2:
   until the work has taken the answer. An HPD low unanswered goes on to the
   release, whose answer alone decides. A release not sent (-ENOSPC),
   refused, or timed out on a live link, or on a link without a tunnel (a
-  fixed HDMI output), fails as before;
+  direct USB-C display), fails as before;
+- a release that timed out on such a link is not forgotten: a connect before
+  its answer sends nothing and does not report success, and the answer
+  releases the port and connects the display that is still attached;
 - a connect that fails once its display is requested releases it as a detach
   does (dcp_dptx_release_locked()): a release that times out holds the port,
   on a revoked or a live link, and a release refused is owed to the next
@@ -93,7 +96,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
     ('dcp', 'dcp_queue_typec_reconnect'), ('dcp', 'dcp_t8132_wait_teardown_answers'),
     ('dcp', 'dcp_t8132_fw27'), ('dcp', 'dcp_t8132_port_held_locked'),
-    ('dcp', 'dcp_t8132_settle_locked'), ('dcp', 'dcp_tb_tunnel_withdrawn'), ('dcp', 'dcp_connect_admitted_locked'),
+    ('dcp', 'dcp_t8132_settle_locked'),
+    ('dcp', 'dcp_t8132_release_unanswered_locked'), ('dcp', 'dcp_tb_tunnel_withdrawn'), ('dcp', 'dcp_connect_admitted_locked'),
     ('dcp', 'dcp_connect_admitted'), ('dcp', 'dcp_dptx_gate_open'),
     ('dcp', 'dcp_dptx_gate_arm'), ('dcp', 'dcp_dptx_gate_disarm'),
     ('dcp', 'dcp_dptx_gate_close'), ('dcp', 'dcp_dptx_send_gated'),
@@ -223,17 +227,21 @@ MUTATIONS = {
     # The late link reports of the old release reach the new connect.
     'late-reports-acted-on': ('fabric', '\treturn dcp_t8132_ext_hw(dcp) && dcp_t8132_late_release(dcp, what);',
                               '\treturn false;'),
-    # A timed-out release sets release_timed_out even when a ticket or release_owed follows it.
-    'timed-out-release-ignores-ticket': ('dcp',
-                                         '\t\tdcp->dptxport[port].release_timed_out =\n'
-                                         '\t\t\tret == -ETIMEDOUT && !ticket && !owed;',
-                                         '\t\tdcp->dptxport[port].release_timed_out = ret == -ETIMEDOUT;'),
+    # A release that timed out on a live link is forgotten when a ticket follows it.
+    'live-release-forgotten': ('dcp', '\t\t\tret == -ETIMEDOUT && !owed;',
+                               '\t\t\tret == -ETIMEDOUT && !ticket && !owed;'),
+    # Its late answer leaves the port connected.
+    'live-release-answer-ignored': ('dcp', '\tif (dcp_t8132_fw27(dcp) && dptx->release_timed_out &&\n',
+                                    '\tif (0 && dptx->release_timed_out &&\n'),
+    # A connect does not wait for that answer and sends the release again.
+    'live-release-sent-again': ('dcp', '\tif (dcp_t8132_release_unanswered_locked(dcp, port)) {',
+                                '\tif (dcp_t8132_release_unanswered_locked(dcp, port) && 0) {'),
     # A timed-out release sets release_timed_out even when release_owed already follows it.
     'timed-out-release-ignores-owed': ('dcp',
                                        '\t\tdcp->dptxport[port].release_timed_out =\n'
-                                       '\t\t\tret == -ETIMEDOUT && !ticket && !owed;',
+                                       '\t\t\tret == -ETIMEDOUT && !owed;',
                                        '\t\tdcp->dptxport[port].release_timed_out =\n'
-                                       '\t\t\tret == -ETIMEDOUT && !ticket;'),
+                                       '\t\t\tret == -ETIMEDOUT;'),
     # A connect with release_owed set runs the release_timed_out path too and sends a second release.
     'timed-out-release-ignores-owed-connect': ('dcp',
                                                '\t\tif (!dcp->dptxport[port].release_timed_out ||\n'
@@ -1026,6 +1034,71 @@ static int release(bool live, bool tunnel, int ret, struct device_node *node)
 	return r;
 }
 
+static void answer(void);
+static void answer_refused(void);
+static void run_port_work(void);
+
+/*
+ * A display that stays attached, on a tunnel or on a direct cable, is
+ * released (a CRTC turned off, a deep sleep then refused) and the firmware
+ * answers too late.
+ */
+static void live_release(bool tunnel)
+{
+	assert(release(true, tunnel, -ETIMEDOUT, &j713_27) == -ETIMEDOUT);
+	/* The error, as before: no hold is taken, the caller keeps the route. */
+	assert(!dcp->t8132_release_late && dcp->dptxport[0].connected && late_pending);
+	dcp->typec_cable_connected = true;
+	release_ret = 0;
+	nrpcs = 0;
+}
+
+static int connect_again(void)
+{
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+	return dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session,
+				    true, false, false, NULL);
+}
+
+static void live_release_cases(void)
+{
+	for (int tunnel = 0; tunnel <= 1; tunnel++) {
+		/* Connected before the answer: nothing sent, no success; the answer connects. */
+		live_release(tunnel);
+		assert(connect_again() == -EBUSY && !nrpcs);
+		answer();
+		run_port_work();
+		assert(!dcp->dptxport[0].connected && dcp->typec_reconnect_wq.pending);
+		run_work();
+		assert(hpd_high && dcp->dptxport[0].connected && !rpc_seen("release"));
+
+		/* Answered before the connect, its work not run yet: requested anew. */
+		live_release(tunnel);
+		answer();
+		assert(connect_again() == 0);
+		assert(hpd_high && dcp->dptxport[0].connected && !rpc_seen("release"));
+		run_port_work();
+		assert(dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending);
+
+		/* Refused late: still requested, so released once more, first. */
+		live_release(tunnel);
+		answer_refused();
+		run_port_work();
+		run_work();
+		assert(rpc_count("release") == 1 && !strcmp(rpcs[0], "release"));
+		assert(hpd_high && dcp->dptxport[0].connected && !dcp->dptxport[0].release_owed);
+
+		/* Unplugged meanwhile: the answer frees the port and connects nothing. */
+		live_release(tunnel);
+		dcp->typec_cable_connected = false;
+		answer();
+		run_port_work();
+		assert(!dcp->dptxport[0].connected && !dcp->typec_reconnect_wq.pending && !nrpcs);
+	}
+	puts("ok live release: answered late, the display still attached is connected again");
+}
+
 static void release_cases(void)
 {
 	/* The tunnel went and the release timed out: route back, port held. */
@@ -1460,22 +1533,7 @@ static void owed_retry_cases(void)
 	assert(hpd_high && dcp->dptxport[0].connected && !rpc_seen("release"));
 	puts("ok owed retry: a detach's release refused at once, sent again unanswered: held");
 
-	/* A display still connected on a live or fixed link: its release's timeout, as before. */
-	assert(release(true, true, -ETIMEDOUT, &j713_27) == -ETIMEDOUT && !dcp->t8132_release_late);
-	assert(dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out);
-	assert(late_pending);
-	/* The next connect must not resend a release while the ticketed call is still unanswered. */
-	dcp->typec_cable_connected = true;
-	scoped_guard(mutex, &dcp->hpd_mutex)
-		dcp->typec_reconnect_session = dcp_session_locked(dcp);
-	nrpcs = 0; release_ret = 0;
-	assert(dcp_dptx_connect_raw(dcp, 0, NULL, &dcp->typec_reconnect_session, true, false, false, NULL) == 0);
-	assert(nrpcs == 0 && dcp->dptxport[0].connected);
-	late_pending = false;
-	assert(release(true, false, -ETIMEDOUT, &j713_27) == -ETIMEDOUT && !dcp->t8132_release_late);
-	assert(dcp->dptxport[0].connected && !dcp->dptxport[0].release_timed_out);
-	late_pending = false;
-	puts("ok owed retry: a connected display's release on a live or fixed link fails as before");
+	live_release_cases();
 
 	/*
 	 * On another processor without a firmware-27 ticket, a timed-out

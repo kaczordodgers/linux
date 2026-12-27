@@ -1036,6 +1036,8 @@ int main(void)
         swap(' struct { bool connected, closed, tile_hint;',
              ' struct { bool connected, release_owed, closed, tile_hint;')
         firmware += ('static bool dcp_t8132_port_held_locked(struct apple_dcp *d) { (void)d; return false; }\n'
+                     'static bool dcp_t8132_release_unanswered_locked(struct apple_dcp *d, u32 port)\n'
+                     '{ (void)d; (void)port; return false; }\n'
                      '/* dcp_dptx_release_locked() for this display: an H17P external, no tunnel. */\n'
                      'static int dcp_dptx_release_locked(struct apple_dcp *d, u32 port)\n'
                      '{ int r; if (!dptx_service_available(&d->dptxport[port]) ||\n'
