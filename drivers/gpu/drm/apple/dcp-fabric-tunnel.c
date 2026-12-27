@@ -1687,6 +1687,10 @@ void dcp_tb_event_work(struct work_struct *work)
 		return;
 	service = READ_ONCE(dptx->service);
 	if (!service || !dptx_service_available(dptx) || !READ_ONCE(dptx->connected)) {
+		if (changed && hpd && dcp_typec_sink_returned(dcp)) {
+			dev_info(dcp->dev, "DP tunnel: HPD high after an unplug, connecting the display again\n");
+			return;
+		}
 		dev_info(dcp->dev, "DP tunnel:%s%s with no connected link: not passed\n",
 			 irq ? " IRQ_HPD" : "", changed ? (hpd ? " HPD high" : " HPD low") : "");
 		return;

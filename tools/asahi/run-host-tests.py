@@ -1845,6 +1845,7 @@ ASAHI_TESTS = {
     't8132-v27-tunnel-tests.py': [([], PASS)],
     't8132-v27-connect-tests.py': [([], PASS)],
     'dock-display-replug-tests.py': [([], PASS)],
+    'tunnel-sink-return-tests.py': [([], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-ctl-match-tests.py': [([], PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],

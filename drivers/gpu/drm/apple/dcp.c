@@ -5168,6 +5168,36 @@ static void dcp_typec_resume_locked(struct apple_dcp *dcp)
 }
 
 /*
+ * The sink of a Thunderbolt DP tunnel raised HPD again while the tunnel
+ * stayed up. Its HPD low was reported to the desktop as an unplug, and the
+ * CRTC turned off for it released the link (dcp_crtc_poweroff()), so there is
+ * no link left to pass the HPD to. The desktop does not light a disconnected
+ * display and the tunnel's provider has nothing new to hand over: connect the
+ * link again from the reconnect work, as for a new attachment. A display the
+ * desktop still has as connected was only turned off, and dcp_poweron()
+ * connects it. Returns false if there is nothing to connect.
+ */
+bool dcp_typec_sink_returned(struct apple_dcp *dcp)
+{
+	struct apple_connector *connector = READ_ONCE(dcp->typec_connector);
+
+	/* These pipes recover through their own lifecycle. */
+	if (dcp->external_native || dcp_is_retained_external(dcp))
+		return false;
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!connector || READ_ONCE(connector->connected) ||
+	    !dcp->typec_work_enabled || dcp->ext_idle_paused ||
+	    READ_ONCE(dcp->crashed) || !dcp->typec_cable_connected ||
+	    READ_ONCE(dcp->typec_follow_retiring) || dcp->dptxport[0].connected)
+		return false;
+	/* The CRTC is off because of the unplug, not to save power. */
+	WRITE_ONCE(dcp->typec_crtc_off, false);
+	dcp->typec_reconnect_recovery = true;
+	dcp_queue_typec_reconnect_locked(dcp, 0);
+	return true;
+}
+
+/*
  * Firmware 27: the firmware answered a timed-out DPTX call (queued by the
  * transport, see afk_recv_handle_reply()), published the DPTX service
  * (dptxport_init()), or the tunnel's provider repeated its request for the
