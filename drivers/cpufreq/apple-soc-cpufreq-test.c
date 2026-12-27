@@ -26,6 +26,7 @@
 #include <linux/kernfs.h>
 #include <linux/kthread.h>
 #include <linux/sched/clock.h>
+#include <linux/thermal.h>
 #include <trace/events/power.h>
 
 #define CFT_REGS_SIZE	0x100
@@ -5732,5 +5733,145 @@ static struct kunit_suite apple_soc_cpufreq_policy_test_suite = {
 	.test_cases = apple_soc_cpufreq_policy_test_cases,
 };
 
+/*
+ * The cooling device of a policy that fails to come back online
+ *
+ * The cpufreq core frees such a policy, so nothing may be left that points to
+ * it. The driver below has a policy for each CPU and works on no cluster.
+ */
+
+static bool cft_cooling_get_fails;
+
+static int cft_cooling_init(struct cpufreq_policy *policy)
+{
+	policy->freq_table = cft_live_table;
+	return 0;
+}
+
+static unsigned int cft_cooling_get(unsigned int cpu)
+{
+	return cft_cooling_get_fails ? 0 : cft_table[0].frequency;
+}
+
+static struct cpufreq_driver cft_cooling_driver = {
+	.name		= "cft-cooling",
+	.flags		= CPUFREQ_IS_COOLING_DEV,
+	.verify		= cpufreq_generic_frequency_table_verify,
+	.init		= cft_cooling_init,
+	.get		= cft_cooling_get,
+	.target_index	= cft_live_target,
+};
+
+static __be32 cft_cooling_cells = cpu_to_be32(2);
+static struct property cft_cooling_prop = {
+	.name	= "#cooling-cells",
+	.value	= &cft_cooling_cells,
+	.length	= sizeof(cft_cooling_cells),
+};
+
+static void cft_cooling_put_node(void *np)
+{
+	of_remove_property(np, &cft_cooling_prop);
+	of_node_put(np);
+}
+
+static void cft_cooling_unregister(void *driver)
+{
+	cpufreq_unregister_driver(driver);
+}
+
+static void cft_cooling_put_device(void *dev)
+{
+	put_device(dev);
+}
+
+/* The cooling device of the policy of @cpu, held until the test ends. */
+static struct device *cft_cooling_device(struct kunit *test, unsigned int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_policy(cpu);
+	struct device *dev;
+
+	KUNIT_ASSERT_NOT_NULL(test, policy);
+	KUNIT_ASSERT_NOT_NULL(test, policy->cdev);
+	dev = get_device(&policy->cdev->device);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, cft_cooling_put_device, dev));
+	KUNIT_ASSERT_TRUE(test, device_is_registered(dev));
+	return dev;
+}
+
+static void cft_test_cooling_failed_online(struct kunit *test)
+{
+	unsigned int cpu = cpumask_last(cpu_online_mask);
+	struct device *first, *second;
+	struct device_node *np;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_CPU_THERMAL))
+		kunit_skip(test, "needs CONFIG_CPU_THERMAL");
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "needs two CPUs");
+	np = of_get_cpu_node(cpu, NULL);
+	if (!np)
+		kunit_skip(test, "needs a devicetree");
+	if (of_property_present(np, cft_cooling_prop.name)) {
+		of_node_put(np);
+		kunit_skip(test, "a CPU of the machine is a cooling device");
+	}
+	ret = of_add_property(np, &cft_cooling_prop);
+	if (ret)
+		of_node_put(np);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, cft_cooling_put_node, np));
+
+	memcpy(cft_live_table, cft_table, sizeof(cft_table));
+	cft_cooling_get_fails = false;
+	ret = cpufreq_register_driver(&cft_cooling_driver);
+	if (ret == -EEXIST)
+		kunit_skip(test, "a cpufreq driver is already registered");
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, cft_cooling_unregister,
+						  &cft_cooling_driver));
+	first = cft_cooling_device(test, cpu);
+
+	/* It stays while the CPU is offline, and over a good online. */
+	KUNIT_ASSERT_EQ(test, remove_cpu(cpu), 0);
+	KUNIT_EXPECT_TRUE(test, device_is_registered(first));
+	KUNIT_ASSERT_EQ(test, add_cpu(cpu), 0);
+	KUNIT_EXPECT_PTR_EQ(test, cft_cooling_device(test, cpu), first);
+
+	/* The CPU comes up without a policy: the cooling device goes too. */
+	KUNIT_ASSERT_EQ(test, remove_cpu(cpu), 0);
+	cft_cooling_get_fails = true;
+	ret = add_cpu(cpu);
+	cft_cooling_get_fails = false;
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NULL(test, cpufreq_cpu_policy(cpu));
+	KUNIT_EXPECT_FALSE(test, device_is_registered(first));
+
+	/* The next try gets a policy with a cooling device of its own. */
+	KUNIT_ASSERT_EQ(test, remove_cpu(cpu), 0);
+	KUNIT_ASSERT_EQ(test, add_cpu(cpu), 0);
+	second = cft_cooling_device(test, cpu);
+	KUNIT_EXPECT_PTR_NE(test, second, first);
+
+	/* The driver goes: so does that one, once. */
+	kunit_release_action(test, cft_cooling_unregister, &cft_cooling_driver);
+	KUNIT_EXPECT_FALSE(test, device_is_registered(second));
+}
+
+static struct kunit_case apple_soc_cpufreq_cooling_test_cases[] = {
+	KUNIT_CASE(cft_test_cooling_failed_online),
+	{}
+};
+
+static struct kunit_suite apple_soc_cpufreq_cooling_test_suite = {
+	.name = "apple_soc_cpufreq_cooling",
+	.test_cases = apple_soc_cpufreq_cooling_test_cases,
+};
+
 kunit_test_suites(&apple_soc_cpufreq_test_suite,
-		  &apple_soc_cpufreq_policy_test_suite);
+		  &apple_soc_cpufreq_policy_test_suite,
+		  &apple_soc_cpufreq_cooling_test_suite);
