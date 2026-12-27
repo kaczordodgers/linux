@@ -495,6 +495,10 @@ const _: () = {
     assert!(LAYOUT_G14X.compute.command_buffer_bytes() <= COMMAND_STRIDE);
     assert!(LAYOUT_G14G.compute.stream_bytes() <= STREAM_STRIDE);
     assert!(LAYOUT_G14X.compute.stream_bytes() <= STREAM_STRIDE);
+    assert!(
+        crate::g14_v27_2_render::FS_BARRIER_AT + crate::g14_v27_2_render::OWN_BARRIER_SIZE
+            <= COMMAND_STRIDE
+    );
 };
 
 pub(crate) struct CommandPool {
@@ -1060,9 +1064,9 @@ impl RootV27_2 {
     }
 
     /// Checks that both render submission rings and queues have room before preparing a scene
-    /// (one TA entry, plus the barrier and run entry on the fragment queue).
-    pub(crate) fn check_render(&self) -> Result {
-        for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
+    /// (one TA entry, plus the barrier(s) and run entry on the fragment queue).
+    pub(crate) fn check_render(&self, extra_fragment_barrier: bool) -> Result {
+        for (dm, count) in [(TILER, 1), (FRAGMENT, 2 + u32::from(extra_fragment_barrier))] {
             let queue = &self.render_queues[dm];
             self.check_work(&queue.positions, &queue.pointers, Some(&queue.announced),
                             RENDER_GROUP, dm, count)?;

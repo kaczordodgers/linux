@@ -1118,6 +1118,10 @@ ASAHI_TESTS = {
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire', 'no-compute-recheck',
                                    'keep-recheck-on-stop', 'keep-pmp-floor-on-failure'), out()),
+    'g14-v27-2-early-fragment-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-fs-barrier', 'wait-all-doomed-renders',
+                                   'no-predecessor-stamp-match', 'early-with-user-timestamps',
+                                   'no-render-recheck'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),

@@ -118,6 +118,23 @@ const FRAGMENT_JOB_PARAMETERS2: usize = 0x3c8;
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+pub(crate) const FS_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
+
+/// G14 opcode-4 stamp dependency barrier record (64 bytes).
+pub(crate) fn encode_barrier(
+    record: &mut [u8],
+    wait: &QueueInfo,
+    wait_target: u32,
+    own_target: u32,
+) {
+    put32(record, 0, 4);
+    put64(record, 0x04, wait.fw_stamp);
+    put64(record, 0x0c, wait.fw_stamp);
+    put32(record, 0x14, wait_target);
+    put32(record, 0x20, wait.slot);
+    put32(record, 0x24, own_target);
+}
+
 /// G14 stamp dependency queued on FS immediately before RunFragment.
 pub(crate) fn encode_own_barrier(
     record: &mut [u8],
@@ -125,12 +142,7 @@ pub(crate) fn encode_own_barrier(
     ta_target: u32,
     fs_target: u32,
 ) {
-    put32(record, 0, 4);
-    put64(record, 0x04, ta.fw_stamp);
-    put64(record, 0x0c, ta.fw_stamp);
-    put32(record, 0x14, ta_target);
-    put32(record, 0x20, ta.slot);
-    put32(record, 0x24, fs_target);
+    encode_barrier(record, ta, ta_target, fs_target);
 }
 
 struct Binding {

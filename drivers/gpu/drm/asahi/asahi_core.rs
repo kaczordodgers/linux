@@ -294,6 +294,10 @@ module! {
             default: -1,
             description: "M1/M2 (G13/G14) binding (-1=auto: enabled, 0=disabled, 1=enabled)",
         },
+        g14_early_second_fragment: u32 {
+            default: 0,
+            description: "G13/G14 27.2: publish second render fragment behind a barrier (0: off)",
+        },
         g15_plus_support: i32 {
             default: -1,
             description: "M3+ binding (-1=auto: yield to compatible DRM_AURORA, 0=off, 1=on)",

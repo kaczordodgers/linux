@@ -141,6 +141,7 @@ def build_harness(mutation=None):
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
+        'early_second_fragment_enabled': extract_item(rt_impl, '    fn early_second_fragment_enabled() -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
@@ -456,6 +457,7 @@ pub mod module_parameters {{
         pub fn set(&self, v: u32) {{ self.0.store(v, Ordering::SeqCst); }}
     }}
     pub static robust_isolation: Param = Param(AtomicU32::new(0));
+    pub static g14_early_second_fragment: Param = Param(AtomicU32::new(0));
 }}
 
 mod mem {{
@@ -833,7 +835,7 @@ mod gpu {{
             ))
         }}
         pub fn check_compute(&self) -> Result {{ Ok(()) }}
-        pub fn check_render(&self) -> Result {{ Ok(()) }}
+        pub fn check_render(&self, _extra_fragment_barrier: bool) -> Result {{ Ok(()) }}
         pub fn stage_compute(&self, _cmd: u64) -> Result<Submission> {{
             if let Some(err) = self.stage_compute_err {{
                 return Err(err);
@@ -879,6 +881,7 @@ mod render {{
     pub const INITBUF_AT: usize = 0xf00;
     pub const OWN_BARRIER_AT: usize = 0xf40;
     pub const OWN_BARRIER_SIZE: usize = 0x40;
+    pub const FS_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
 
     pub struct Common;
     pub struct Prep {{
@@ -928,6 +931,7 @@ mod render {{
         _state: u64, _command: &crate::m3::agx_uapi::UapiRenderCommand, _scene: &Prep,
         _ts: [u64; 2], _att: &(),
     ) -> Result {{ Ok(()) }}
+    pub fn encode_barrier(_rec: &mut [u8], _wait: &gpu::QueueInfo, _wait_s: u32, _own_s: u32) {{}}
     pub fn encode_own_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
 }}
 
@@ -1213,6 +1217,7 @@ struct RenderFlight {{
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
+    predecessor_fragment_stamp: Option<event::EventValue>,
     tiler_target: u32,
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
