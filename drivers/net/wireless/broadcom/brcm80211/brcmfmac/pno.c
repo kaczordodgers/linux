@@ -27,7 +27,6 @@
 #define BRCMF_PNO_HIDDEN_BIT		2
 #define BRCMF_PNO_SCHED_SCAN_PERIOD	30
 
-#define BRCMF_PNO_MAX_BUCKETS		16
 #define GSCAN_BATCH_NO_THR_SET			101
 #define GSCAN_RETRY_THRESHOLD			3
 
@@ -679,6 +678,34 @@ int brcmf_pno_stop_sched_scan(struct brcmf_if *ifp, u64 reqid)
 		(void)brcmf_pno_config_sched_scans(ifp, NULL);
 
 	return 0;
+}
+
+int brcmf_pno_stop_all_sched_scans(struct brcmf_if *ifp, u64 *reqids,
+				   size_t max_reqs)
+{
+	struct brcmf_pno_info *pi;
+	size_t i, n_reqs;
+
+	brcmf_dbg(TRACE, "enter\n");
+
+	pi = ifp_to_pno(ifp);
+	if (!pi)
+		return 0;
+
+	mutex_lock(&pi->req_lock);
+	n_reqs = pi->n_reqs > 0 ? pi->n_reqs : 0;
+	for (i = 0; i < n_reqs; i++) {
+		if (reqids && i < max_reqs)
+			reqids[i] = pi->reqs[i]->reqid;
+		pi->reqs[i] = NULL;
+	}
+	pi->n_reqs = 0;
+	mutex_unlock(&pi->req_lock);
+
+	if (n_reqs)
+		brcmf_pno_clean(ifp);
+
+	return reqids ? min(n_reqs, max_reqs) : n_reqs;
 }
 
 int brcmf_pno_attach(struct brcmf_cfg80211_info *cfg)
@@ -1821,6 +1848,52 @@ static void brcmf_pno_test_staged_publish_and_clear_slot(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, pi->reqs[0]);
 }
 
+static void brcmf_pno_test_stop_all_sched_scans(struct kunit *test)
+{
+	struct brcmf_pno_test_fw fw = { .version = 2, .gscan = true };
+	struct brcmf_if *ifp = brcmf_pno_test_fw_init(test, &fw);
+	struct brcmf_pno_info *pi = ifp_to_pno(ifp);
+	struct cfg80211_sched_scan_request *r0, *r1, *r2;
+	u64 reqids[BRCMF_PNO_MAX_BUCKETS];
+
+	/* Empty PNO state returns 0 cleanly. */
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_stop_all_sched_scans(ifp, reqids,
+						       ARRAY_SIZE(reqids)),
+			0);
+
+	/* Multi-request scan (reqid >= 1) drains all entries in one clean. */
+	r1 = brcmf_pno_test_request(test, 2);
+	r1->reqid = 42;
+	r2 = brcmf_pno_test_request(test, 2);
+	r2->reqid = 99;
+	KUNIT_ASSERT_EQ(test, brcmf_pno_start_sched_scan(ifp, r1), 0);
+	KUNIT_ASSERT_EQ(test, brcmf_pno_start_sched_scan(ifp, r2), 0);
+	KUNIT_EXPECT_EQ(test, pi->n_reqs, 2);
+
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_stop_all_sched_scans(ifp, reqids,
+						       ARRAY_SIZE(reqids)),
+			2);
+	KUNIT_EXPECT_EQ(test, pi->n_reqs, 0);
+	KUNIT_EXPECT_NULL(test, pi->reqs[0]);
+	KUNIT_EXPECT_NULL(test, pi->reqs[1]);
+	KUNIT_EXPECT_EQ(test, reqids[0], 42ULL);
+	KUNIT_EXPECT_EQ(test, reqids[1], 99ULL);
+
+	/* Legacy reqid == 0 is reported distinctly from empty state. */
+	r0 = brcmf_pno_test_request(test, 2);
+	r0->reqid = 0;
+	KUNIT_ASSERT_EQ(test, brcmf_pno_start_sched_scan(ifp, r0), 0);
+	KUNIT_EXPECT_EQ(test,
+			brcmf_pno_stop_all_sched_scans(ifp, reqids,
+						       ARRAY_SIZE(reqids)),
+			1);
+	KUNIT_EXPECT_EQ(test, pi->n_reqs, 0);
+	KUNIT_EXPECT_NULL(test, pi->reqs[0]);
+	KUNIT_EXPECT_EQ(test, reqids[0], 0ULL);
+}
+
 static struct kunit_case brcmf_pno_test_cases[] = {
 	KUNIT_CASE(brcmf_pno_test_v3_firmware),
 	KUNIT_CASE(brcmf_pno_test_v2_firmware),
@@ -1835,6 +1908,7 @@ static struct kunit_case brcmf_pno_test_cases[] = {
 	KUNIT_CASE(brcmf_pno_test_prep_fwconfig_freq_clamp),
 	KUNIT_CASE(brcmf_pno_test_immutable_event_callbacks_across_v2_v3),
 	KUNIT_CASE(brcmf_pno_test_staged_publish_and_clear_slot),
+	KUNIT_CASE(brcmf_pno_test_stop_all_sched_scans),
 	{}
 };
 

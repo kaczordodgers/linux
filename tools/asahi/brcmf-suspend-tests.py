@@ -34,7 +34,12 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-typedef int32_t s32; typedef uint32_t u32; typedef uint8_t u8; typedef uint32_t __le32;
+typedef int32_t s32; typedef uint32_t u32; typedef uint64_t u64; typedef uint8_t u8; typedef uint32_t __le32;
+#define min(x, y) ((x) < (y) ? (x) : (y))
+#define BRCMF_PNO_MAX_BUCKETS 16
+struct cfg80211_sched_scan_request { u64 reqid; };
+static unsigned pno_warns;
+#define WARN(cond, ...) ({ int __c = !!(cond); if (__c) pno_warns++; __c; })
 typedef int irqreturn_t;
 enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 #define le32_to_cpu(x) (x)
@@ -95,14 +100,19 @@ struct brcmf_bus { enum brcmf_bus_state state; struct brcmf_pub *drvr; bool wowl
  bool wowl_s2idle_only, wowl_deep_relay, dark_held;
  struct { struct pcie_priv *pcie; } bus_priv; };
 struct brcmf_proto { void *pd; };
+struct brcmf_cfg80211_info;
 struct brcmf_pub { struct brcmf_bus *bus_if; struct brcmf_if *iflist[BRCMF_MAX_IFS];
- struct brcmf_proto *proto; };
+ struct brcmf_proto *proto; struct brcmf_cfg80211_info *config; };
+struct brcmf_pno_info { int n_reqs; struct cfg80211_sched_scan_request *reqs[BRCMF_PNO_MAX_BUCKETS]; struct mutex req_lock; };
+#define ifp_to_pno(_ifp) ((_ifp)->drvr->config->pno)
 struct brcmf_cfg80211_info { struct brcmf_pub *pub;
  bool suspended, country_pending, force_band_setup; char country_alpha2[2];
 unsigned long scan_status; struct wiphy *wiphy;
 struct {struct brcmf_cfg80211_vif *first;} vif_list;
 struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
 bool radio_downed;
+struct brcmf_pno_info *pno;
+u32 int_escan_map;
 struct {int work, lock;} ps_nap; };
 struct ieee80211_supported_band { int band; };
 struct wiphy {
@@ -126,6 +136,10 @@ static struct brcmf_msgbuf msgbuf;
 static struct net_device ndev[2];
 static struct brcmf_if ifp[2];
 static struct brcmf_cfg80211_info cfg;
+static struct brcmf_pno_info pno_info;
+static unsigned pfn_disables, pfn_clears, pno_reconfigs, escan_completes;
+static u64 stopped_reqids[BRCMF_PNO_MAX_BUCKETS];
+static unsigned stopped_count;
 static struct wiphy wiphy;
 static struct device device;
 static struct pci_dev pdev;
@@ -153,7 +167,9 @@ static int brcmf_fil_iovar_data_get(struct brcmf_if *i,const char *s,void *v,siz
  (void)i;(void)s;(void)n;can_command();country_gets++;memset(v,0,sizeof(struct brcmf_fil_country_le));return failure==1?-EIO:0;
 }
 static int brcmf_fil_iovar_data_set(struct brcmf_if *i,const char *s,void *v,size_t n) {
- (void)i;(void)s;(void)n;can_command();sets++;memcpy(applied,v,2);return failure==2?-EIO:0;
+ (void)i;(void)n;can_command();
+ if(!strcmp(s,"pfnclear")) { pfn_clears++; return 0; }
+ sets++;memcpy(applied,v,2);return failure==2?-EIO:0;
 }
 static int brcmf_translate_country_code(struct brcmf_pub *p,char *a,struct brcmf_fil_country_le *c) {
  (void)p;memcpy(c->alpha2,a,2);return translation;
@@ -384,7 +400,11 @@ static bool check_vif_up(struct brcmf_cfg80211_vif *v) {(void)v;return vif_up;}
 static unsigned feats;
 static bool brcmf_feat_is_enabled(struct brcmf_if *i,int f) {(void)i;return feats&BIT(f);}
 static void brcmf_report_wowl_wakeind(struct wiphy *w,struct brcmf_if *i) {(void)w;(void)i;can_command();}
-static void brcmf_fil_iovar_int_set(struct brcmf_if *i,const char *s,int n) {(void)i;(void)s;(void)n;can_command();}
+static int brcmf_fil_iovar_int_set(struct brcmf_if *i,const char *s,int n) {
+ (void)i;can_command();
+ if(!strcmp(s,"pfn") && n==0) pfn_disables++;
+ return 0;
+}
 static void brcmf_config_wowl_pattern(struct brcmf_if *i,const char *s,void *p,int n,void *q,int t) {(void)i;(void)s;(void)p;(void)n;(void)q;(void)t;can_command();}
 static void brcmf_configure_arp_nd_offload(struct brcmf_if *i,bool b) {(void)i;(void)b;can_command();}
 static int reinit_step, fail_step, configured_pm;
@@ -437,7 +457,12 @@ static int brcmf_fil_cmd_int_set(struct brcmf_if *i, int cmd, int value) {
  assert(value == (cmd == BRCMF_C_SET_PM ? configured_pm : 1));
  return observe_reinit(i, cmd);
 }
-static void brcmf_cfg80211_sched_scan_stop(struct wiphy *w,struct net_device *n,int i) {(void)w;(void)n;(void)i;can_command();}
+static int brcmf_pno_config_sched_scans(struct brcmf_if *i,struct cfg80211_sched_scan_request *r) {(void)i;(void)r;pno_reconfigs++;return 0;}
+static s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *c,struct brcmf_if *i,bool a,bool f) {(void)i;(void)a;(void)f;c->int_escan_map=0;escan_completes++;return 0;}
+static void cfg80211_sched_scan_stopped_locked(struct wiphy *w,u64 reqid) {
+ assert(w==&wiphy && stopped_count<ARRAY_SIZE(stopped_reqids));
+ stopped_reqids[stopped_count++]=reqid;
+}
 static void brcmf_fweh_unregister(struct brcmf_pub *p,int e) {(void)p;(void)e;}
 #define brcmf_fweh_register(p,e,f) ((void)(p),(void)(e))
 static void brcmf_abort_scanning(struct brcmf_cfg80211_info *c) {(void)c;can_command();}
@@ -467,9 +492,12 @@ static void reset(void) {
  memset(ifp,0,sizeof(ifp));memset(&cfg,0,sizeof(cfg));memset(&msgbuf,0,sizeof(msgbuf));
  memset(&devinfo,0,sizeof(devinfo));
  bus.state=BRCMF_BUS_UP;bus.drvr=&pub;bus.bus_priv.pcie=&pcie;pcie.devinfo=&devinfo;
- pub.bus_if=&bus;pub.proto=&proto;proto.pd=&msgbuf;msgbuf.drvr=&pub;msgbuf.max_flowrings=4;
+ pub.bus_if=&bus;pub.proto=&proto;pub.config=&cfg;proto.pd=&msgbuf;msgbuf.drvr=&pub;msgbuf.max_flowrings=4;
  for(int i=0;i<2;i++){ifp[i].drvr=&pub;ifp[i].ndev=&ndev[i];pub.iflist[i]=&ifp[i];}
- cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
+ memset(&pno_info,0,sizeof(pno_info));
+ cfg.pub=&pub;cfg.wiphy=&wiphy;cfg.pno=&pno_info;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
+ pno_warns=pfn_disables=pfn_clears=pno_reconfigs=escan_completes=stopped_count=0;
+ memset(stopped_reqids,0,sizeof(stopped_reqids));
  static typeof(*devinfo.reginfo) regs={.int_d2h_db=1,.int_fn0=2,.mailboxmask=4,.mailboxint=8};
  assert(!wake_refs);hard_wakes=0;
  devinfo.reginfo=&regs;bar_writes=reset_allows=reset_requests=0;
@@ -1104,6 +1132,63 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
          radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
   cases++;
  }
+ /* Suspending with active scheduled scans must stop every reqid without
+  * WARN("reqid not found"), clean firmware PNO once, and notify cfg80211. */
+ {
+  static struct cfg80211_wowlan magic = { .magic_pkt = true };
+  struct cfg80211_sched_scan_request r1 = { .reqid = 42 };
+  struct cfg80211_sched_scan_request r2 = { .reqid = 99 };
+  struct cfg80211_sched_scan_request r0 = { .reqid = 0 };
+
+  /* Multi-request scan (reqid >= 1) during WoWLAN s2idle. */
+  reset();
+  feats = BIT(BRCMF_FEAT_PNO) | BIT(BRCMF_FEAT_WOWL);
+  pno_info.reqs[0] = &r1;
+  pno_info.reqs[1] = &r2;
+  pno_info.n_reqs = 2;
+  cfg.int_escan_map = BIT(0);
+  wowl_configs = 0;
+  assert(!brcmf_cfg80211_suspend(&wiphy, &magic) && cfg.suspended && wowl_configs == 1);
+  assert(pno_warns == 0 && pno_info.n_reqs == 0 && !pno_info.reqs[0] && !pno_info.reqs[1]);
+  assert(pfn_disables == 1 && pfn_clears == 1 && pno_reconfigs == 0);
+  assert(escan_completes == 1 && cfg.int_escan_map == 0);
+  assert(stopped_count == 2 && stopped_reqids[0] == 42 && stopped_reqids[1] == 99);
+  cases++;
+
+  /* Legacy reqid == 0 scan during WoWLAN s2idle must notify cfg80211 too. */
+  reset();
+  feats = BIT(BRCMF_FEAT_PNO) | BIT(BRCMF_FEAT_WOWL);
+  pno_info.reqs[0] = &r0;
+  pno_info.n_reqs = 1;
+  wowl_configs = 0;
+  assert(!brcmf_cfg80211_suspend(&wiphy, &magic) && cfg.suspended && wowl_configs == 1);
+  assert(pno_warns == 0 && pno_info.n_reqs == 0 && !pno_info.reqs[0]);
+  assert(pfn_disables == 1 && pfn_clears == 1);
+  assert(stopped_count == 1 && stopped_reqids[0] == 0);
+  cases++;
+
+  /* Refused deep-sleep WoWLAN with reqid >= 1 must not WARN and must clean PNO. */
+  reset();
+  feats = BIT(BRCMF_FEAT_PNO) | BIT(BRCMF_FEAT_WOWL);
+  bus.wowl_s2idle_only = true;
+  pm_suspend_target_state = PM_SUSPEND_ON;
+  pno_info.reqs[0] = &r1;
+  pno_info.n_reqs = 1;
+  wowl_configs = 0;
+  assert(brcmf_cfg80211_suspend(&wiphy, &magic) == 1 && !cfg.suspended && !wowl_configs);
+  assert(pno_warns == 0 && pno_info.n_reqs == 0 && !pno_info.reqs[0]);
+  assert(pfn_disables == 1 && pfn_clears == 1);
+  assert(stopped_count == 1 && stopped_reqids[0] == 42);
+  cases++;
+
+  /* No active PNO requests: no firmware clean and no cfg80211 stop event. */
+  reset();
+  feats = BIT(BRCMF_FEAT_PNO) | BIT(BRCMF_FEAT_WOWL);
+  wowl_configs = 0;
+  assert(!brcmf_cfg80211_suspend(&wiphy, &magic) && cfg.suspended && wowl_configs == 1);
+  assert(pno_warns == 0 && pfn_disables == 0 && pfn_clears == 0 && stopped_count == 0);
+  cases++;
+ }
  printf("%u regulatory, TX queue, worker retention and PCIe PM controls passed\n",cases);
  return 0;
 }
@@ -1129,19 +1214,28 @@ def main():
                                               'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm',
                                               'd3-timeout-refuse', 'd3-timeout-wowl', 'd3-timeout-dma',
                                               'd3-timeout-hot', 'd3-timeout-reset',
-                                              'd3-timeout-irq'])
+                                              'd3-timeout-irq', 'pno-suspend-reqid0',
+                                              'pno-suspend-no-notify'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
-               for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
+               for name in ('cfg80211', 'core', 'pcie', 'msgbuf', 'pno')}
     ops = re.search(r'static const struct dev_pm_ops brcmf_pciedrvr_pm = \{(.*?)\};',
                     sources['pcie'], re.S)[1]
     assert re.search(r'\.suspend_noirq\s*=\s*brcmf_pcie_pm_suspend_noirq,', ops)
     reasons = (DRIVER / 'core.h').read_text()
     reasons = re.search(r'enum brcmf_netif_stop_reason \{.*?\};', reasons, re.S)[0]
+    pno_funcs = ['brcmf_pno_has_requests', 'brcmf_pno_remove_request',
+                 'brcmf_pno_clean', 'brcmf_pno_stop_sched_scan']
+    if 'brcmf_pno_stop_all_sched_scans(' in sources['pno']:
+        pno_funcs.append('brcmf_pno_stop_all_sched_scans')
+    cfg_funcs = ['brcmf_setup_wiphybands', 'brcmf_cfg80211_update_country',
+                 'brcmf_cfg80211_reg_notifier', 'brcmf_cfg80211_sched_scan_stop']
+    if 'brcmf_cfg80211_stop_sched_scans(' in sources['cfg80211']:
+        cfg_funcs.append('brcmf_cfg80211_stop_sched_scans')
+    cfg_funcs.extend(['brcmf_cfg80211_suspend', 'brcmf_cfg80211_resume'])
     groups = {
-        'cfg80211': ['brcmf_setup_wiphybands', 'brcmf_cfg80211_update_country',
-                     'brcmf_cfg80211_reg_notifier', 'brcmf_cfg80211_suspend',
-                     'brcmf_cfg80211_resume'],
+        'pno': pno_funcs,
+        'cfg80211': cfg_funcs,
         'core': ['brcmf_txflowblock_if', 'brcmf_bus_change_state'],
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
@@ -1266,6 +1360,12 @@ def main():
         body = body.replace('\t\t\tbrcmf_pcie_reset_device(devinfo);\n', '\t\t\t;\n')
     elif args.mutation == 'd3-timeout-irq':
         body = body.replace('\t\t\tbrcmf_pcie_release_irq(devinfo);\n', '')
+    elif args.mutation == 'pno-suspend-reqid0':
+        body = body.replace('\t\tbrcmf_cfg80211_stop_sched_scans(wiphy, ndev);\n',
+                            '\t\tbrcmf_cfg80211_sched_scan_stop(wiphy, ndev, 0);\n')
+    elif args.mutation == 'pno-suspend-no-notify':
+        body = body.replace('\t\tcfg80211_sched_scan_stopped_locked(wiphy, reqids[i]);\n',
+                            '\t\t(void)reqids[i];\n')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
 
     def run(out):

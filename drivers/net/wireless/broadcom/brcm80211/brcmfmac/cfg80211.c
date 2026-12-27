@@ -5116,6 +5116,22 @@ static int brcmf_cfg80211_sched_scan_stop(struct wiphy *wiphy,
 	return 0;
 }
 
+static void brcmf_cfg80211_stop_sched_scans(struct wiphy *wiphy,
+					    struct net_device *ndev)
+{
+	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+	struct brcmf_if *ifp = netdev_priv(ndev);
+	u64 reqids[BRCMF_PNO_MAX_BUCKETS];
+	int i, n_reqs;
+
+	n_reqs = brcmf_pno_stop_all_sched_scans(ifp, reqids,
+						ARRAY_SIZE(reqids));
+	if (cfg->int_escan_map)
+		brcmf_notify_escan_complete(cfg, ifp, true, true);
+	for (i = 0; i < n_reqs; i++)
+		cfg80211_sched_scan_stopped_locked(wiphy, reqids[i]);
+}
+
 static __always_inline void brcmf_delay(u32 ms)
 {
 	if (ms < 1000 / HZ) {
@@ -6244,7 +6260,7 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 
 	/* Stop scheduled scan */
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_PNO))
-		brcmf_cfg80211_sched_scan_stop(wiphy, ndev, 0);
+		brcmf_cfg80211_stop_sched_scans(wiphy, ndev);
 
 	/* end any scanning */
 	if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))

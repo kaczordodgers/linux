@@ -7,6 +7,7 @@
 
 #define BRCMF_PNO_SCAN_COMPLETE			1
 #define BRCMF_PNO_MAX_PFN_COUNT			16
+#define BRCMF_PNO_MAX_BUCKETS			16
 #define BRCMF_PNO_SCHED_SCAN_MIN_PERIOD	10
 #define BRCMF_PNO_SCHED_SCAN_MAX_PERIOD	508
 
@@ -29,6 +30,18 @@ int brcmf_pno_start_sched_scan(struct brcmf_if *ifp,
  * @reqid: unique identifier of scan to be stopped.
  */
 int brcmf_pno_stop_sched_scan(struct brcmf_if *ifp, u64 reqid);
+
+/**
+ * brcmf_pno_stop_all_sched_scans - stop all active scheduled scans on device.
+ *
+ * @ifp: interface object used.
+ * @reqids: optional array receiving the stopped request ids.
+ * @max_reqs: capacity of @reqids.
+ *
+ * Return: number of stopped requests (or entries written to @reqids when given).
+ */
+int brcmf_pno_stop_all_sched_scans(struct brcmf_if *ifp, u64 *reqids,
+				   size_t max_reqs);
 
 /**
  * brcmf_pno_wiphy_params - fill scheduled scan parameters in wiphy instance.
