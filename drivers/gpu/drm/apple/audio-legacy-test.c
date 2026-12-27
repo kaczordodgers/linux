@@ -321,6 +321,48 @@ static void dcpaud_legacy_replaced_instance_ends_stream(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
 }
 
+/*
+ * The sink goes while the stream plays: an xrun, which userspace can prepare
+ * and start again, into the void. The next sink ends that one the same way.
+ */
+static void dcpaud_legacy_unplug_ends_as_xrun(struct kunit *test)
+{
+	struct dcp_audio *audio;
+	struct snd_pcm_substream *sub = dcpaud_legacy_running(test, &audio);
+	struct dcpaud_card *cpriv = dcpaud_substream_card(sub);
+	unsigned int steps;
+
+	mutex_lock(&audio->data_lock);
+	dcpaud_report_hotplug(audio, false, NULL);
+	KUNIT_EXPECT_EQ(test, (int)sub->runtime->state, (int)SNDRV_PCM_STATE_XRUN);
+	KUNIT_EXPECT_STREQ(test, dcpaud_legacy_current->sequence, "TQXS");
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+
+	/* A 10 s period never elapses here */
+	sub->runtime->period_size = 480000;
+	KUNIT_ASSERT_EQ(test, dcp_pcm_prepare(sub), 0);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_TRUE(test, cpriv->void_running);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+	sub->runtime->state = SNDRV_PCM_STATE_RUNNING;
+	sub->runtime->status->state = SNDRV_PCM_STATE_RUNNING;
+
+	mutex_lock(&audio->data_lock);
+	dcpaud_report_hotplug(audio, true, NULL);
+	KUNIT_EXPECT_EQ(test, (int)sub->runtime->state, (int)SNDRV_PCM_STATE_XRUN);
+	KUNIT_EXPECT_FALSE(test, cpriv->void_running);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_sync_stop(sub), 0);
+
+	/* Prepared before that sink came: START and its STOP touch nothing */
+	steps = dcpaud_legacy_current->nsequence;
+	KUNIT_EXPECT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_START), -EPIPE);
+	KUNIT_EXPECT_EQ(test, dcp_pcm_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_FALSE(test, cpriv->void_running);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_current->nsequence, steps);
+	KUNIT_EXPECT_EQ(test, dcpaud_legacy_usage(audio), 0);
+}
+
 /* A connect with the stream's own instance still published leaves it playing */
 static void dcpaud_legacy_same_instance_keeps_stream(struct kunit *test)
 {
@@ -1080,6 +1122,7 @@ static struct kunit_case dcpaud_legacy_cases[] = {
 #endif
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(dcpaud_legacy_replaced_instance_ends_stream),
+	KUNIT_CASE(dcpaud_legacy_unplug_ends_as_xrun),
 	KUNIT_CASE(dcpaud_legacy_same_instance_keeps_stream),
 	KUNIT_CASE(dcpaud_legacy_replaced_instance_keeps_void),
 #endif

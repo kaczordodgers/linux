@@ -974,6 +974,12 @@ ASAHI_TESTS = {
                                    'sleep-keeps-reset-used', 'unordered-pm-notifier'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
     'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug', 'no-void-limit', 'no-read-ahead', 'read-ahead-on-sio'), []),
+    # A DP audio stream outlives its sink and plays to the next one.
+    'dcpaud-unplug-tests.py': [([], PASS)]
+        + mutations('--mutation', ('disconnected', 'no-return', 'stop-current',
+                                     'prepare-fails', 'format-fails', 'no-dma-config',
+                                     'format-of-old-sink', 'drop-held-link', 'keep-own-link',
+                                     'void-with-sink', 'stop-unstarted'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
     # slot, so the dp-audio domain dropped under a running DCP.
     'dcpaud-sleep-hold-tests.py': [(out(), PASS)]

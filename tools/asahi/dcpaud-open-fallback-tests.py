@@ -237,7 +237,6 @@ struct dcpaud_card {
 	bool runtime_live;
 	unsigned int open_cookie;
 	bool open_unplugged;
-	bool kept;
 	struct snd_pcm_chmap_elem selected_chmap;
 	struct snd_dma_buffer *void_dmab;
 };

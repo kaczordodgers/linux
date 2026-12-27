@@ -495,7 +495,7 @@ static void dcpaud_failed_start_keeps_held_link(struct kunit *test)
 	sub->runtime->channels = 2;
 	sub->runtime->dma_area = kunit_kzalloc(test, 64, GFP_KERNEL);
 	sub->runtime->dma_bytes = 64;
-	KUNIT_ASSERT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -ENXIO);
+	KUNIT_ASSERT_EQ(test, dcp_pcm_native_start(sub, SNDRV_PCM_TRIGGER_START), -EPIPE);
 	KUNIT_ASSERT_EQ(test, dcp_pcm_native_trigger(sub, SNDRV_PCM_TRIGGER_STOP), 0);
 	KUNIT_EXPECT_STREQ(test, dcpaud_link_current->sequence, "");
 	KUNIT_EXPECT_FALSE(test, audio->dma_cleared);

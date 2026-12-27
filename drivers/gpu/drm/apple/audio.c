@@ -157,8 +157,6 @@ struct dcpaud_card {
 	bool runtime_live;
 	unsigned int open_cookie;
 	bool open_unplugged;
-	/* Suspended for a system sleep and kept when its sink went, see dcpaud_take_kept() */
-	bool kept;
 	struct snd_pcm_chmap_elem selected_chmap;
 	struct dcp_sound_cookie selected_cookie;
 	/* stream runs without a sink, see dcpaud_void_start() */
@@ -788,7 +786,6 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 
 	cpriv->selected_chmap.channels = 0;
 	cpriv->open_unplugged = false;
-	WRITE_ONCE(cpriv->kept, false);
 	dcpaud_free_void_buffer(substream);
 
 	if (!substream->runtime->private_data)
@@ -816,13 +813,26 @@ static int dcpaud_connection_up(struct dcpaud_card *cpriv)
 }
 
 /*
- * A stream suspended for a system sleep is kept when the display drops its
- * sink for the sleep (dcpaud_report_hotplug()), and goes on with the sink
- * connected after the wake: its next hw_params or prepare reads that sink's
+ * The stream plays into the void. With a sink but not dcpaud_connection_up(),
+ * it has yet to take that sink's connection, see dcpaud_take_kept().
+ */
+static bool dcpaud_no_sink(struct dcpaud_card *cpriv)
+{
+	guard(mutex)(&cpriv->dcpaud->data_lock);
+	return cpriv->open_unplugged || !cpriv->dcpaud->connected;
+}
+
+/*
+ * A stream is kept when its sink goes: ended as an xrun, or suspended for a
+ * system sleep (dcpaud_report_hotplug()). It plays into the void until a sink
+ * is connected again: its next hw_params or prepare then reads that sink's
  * elements and takes its connection. A prepare (userspace recovering the
- * suspended stream) selects the stream's element anew from its parameters.
- * Without a sink, or with one that does not take the stream's format, the
- * stream fails and userspace opens a new one.
+ * stream) selects the stream's element anew from its parameters. With a sink
+ * that does not take the stream's format, it plays into the void until
+ * userspace opens a new one.
+ *
+ * The sink can go or change meanwhile: ALSA prepares without the stream lock.
+ * The connection taken is then an old one, and START refuses it.
  */
 static int dcpaud_take_kept(struct dcpaud_card *cpriv, struct snd_pcm_runtime *runtime)
 {
@@ -832,12 +842,11 @@ static int dcpaud_take_kept(struct dcpaud_card *cpriv, struct snd_pcm_runtime *r
 	unsigned int cookie;
 	int ret;
 
-	if (!READ_ONCE(cpriv->kept))
-		return 0;
 	scoped_guard(mutex, &dcpaud->data_lock) {
-		if (!dcpaud->connected)
-			return -ENXIO;
 		cookie = dcpaud->connection_cookie;
+		if (cpriv->open_unplugged || !dcpaud->connected ||
+		    cpriv->open_cookie == cookie)
+			return 0;
 	}
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/* The display closed the stream's audio service with its sink. */
@@ -858,13 +867,29 @@ static int dcpaud_take_kept(struct dcpaud_card *cpriv, struct snd_pcm_runtime *r
 		i = hw_param_interval(&params, SNDRV_PCM_HW_PARAM_RATE);
 		i->min = i->max = runtime->rate;
 		ret = dcpaud_select_cookie(cpriv, &params);
-		if (ret <= 0)
-			return ret ? ret : -EINVAL;
+		if (ret < 0)
+			return ret;
+		if (!ret) {
+			guard(mutex)(&dcpaud->data_lock);
+			if (dcpaud->connected && dcpaud->connection_cookie == cookie)
+				cpriv->open_unplugged = true;
+			return 0;
+		}
+		/* An hw_params without a sink left the channel as it was. */
+		if (!dcpaud_native_link(dcpaud)) {
+			struct dma_slave_config slave_config = {
+				.direction = DMA_MEM_TO_DEV,
+				.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+			};
+
+			ret = dmaengine_slave_config(dcpaud->chan, &slave_config);
+			if (ret)
+				return ret;
+		}
 	}
 	scoped_guard(mutex, &dcpaud->data_lock)
 		cpriv->open_cookie = cookie;
-	WRITE_ONCE(cpriv->kept, false);
-	dev_dbg(dcpaud->dev, "suspended stream goes on with the sink connected now\n");
+	dev_dbg(dcpaud->dev, "stream goes on with the sink connected now\n");
 	return 0;
 }
 
@@ -1013,7 +1038,8 @@ static void dcpaud_void_work(struct work_struct *work)
  * 130000 times a second for as long as something plays (a monitor
  * without audio, or none attached). Play into the void instead, as HDMI
  * PCMs elsewhere do: the stream runs on the clock, without DMA, and its
- * samples are dropped. A sink attached later gets the next stream opened.
+ * samples are dropped. A sink attached later gets the next stream opened, or
+ * one that lost its own sink, see dcpaud_take_kept().
  */
 static int dcpaud_void_start(struct snd_pcm_substream *substream)
 {
@@ -1057,8 +1083,11 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		if (cpriv->open_unplugged || !dcpaud_connection_up(cpriv))
+		if (dcpaud_no_sink(cpriv))
 			return dcpaud_void_start(substream);
+		/* An xrun: userspace prepares the stream for the sink there is now. */
+		if (!dcpaud_connection_up(cpriv))
+			return -EPIPE;
 
 		/* A START can follow a failed one before sync_stop ran */
 		if (!cpriv->pm_held) {
@@ -1078,6 +1107,9 @@ static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 			cpriv->void_running = false;
 			return 0;
 		}
+		/* START took nothing */
+		if (!cpriv->pm_held)
+			return 0;
 		break;
 
 	default:
@@ -1586,8 +1618,8 @@ static int dcp_pcm_native_prepare(struct snd_pcm_substream *substream)
 	if (ret)
 		return ret;
 
-	if (!dcpaud_connection_up(cpriv))
-		return -ENXIO;
+	if (cpriv->open_unplugged || !dcpaud_connection_up(cpriv))
+		return 0;
 
 	guard(mutex)(&dcpaud->link_lock);
 	dcpaud_drop_stale(dcpaud);
@@ -1631,8 +1663,9 @@ static int dcp_pcm_native_start(struct snd_pcm_substream *substream, int cmd)
 	bool held, link_first;
 	int ret;
 
+	/* An xrun: userspace prepares the stream for the sink there is now. */
 	if (!dcpaud_connection_up(cpriv))
-		return -ENXIO;
+		return -EPIPE;
 
 	/* The first link of the connection waits for the sink to settle. */
 	scoped_guard(mutex, &dcpaud->data_lock)
@@ -1719,7 +1752,7 @@ static int dcp_pcm_native_trigger(struct snd_pcm_substream *substream, int cmd)
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		if (cpriv->open_unplugged)
+		if (dcpaud_no_sink(cpriv))
 			return dcpaud_void_start(substream);
 
 		/*
@@ -1768,7 +1801,9 @@ static int dcp_pcm_native_sync_stop(struct snd_pcm_substream *substream)
 
 	cancel_delayed_work_sync(&cpriv->void_work);
 	/* Such a stream has no DMA or link: one held now is a later sink's. */
-	if (cpriv->open_unplugged)
+	if (cpriv->open_unplugged ||
+	    (!READ_ONCE(dcpaud->stream_dma) && !READ_ONCE(dcpaud->dma_cleared) &&
+	     !dcpaud_no_sink(cpriv) && !dcpaud_connection_up(cpriv)))
 		return 0;
 
 	WRITE_ONCE(dcpaud->stream_dma, false);
@@ -2235,23 +2270,26 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected,
 	if (jack)
 		snd_jack_report(jack, connected ? SND_JACK_AVOUT : 0);
 
-	if (!connected && substream) {
+	if (substream) {
 		guard(mutex)(&cpriv->runtime_lock);
-		if (!cpriv->runtime_live)
+		/* A stream opened without a sink plays on, see dcpaud_void_start(). */
+		if (!cpriv->runtime_live || cpriv->open_unplugged)
+			return;
+		/* Opened or prepared on this connection already */
+		if (connected && dcpaud_connection_up(cpriv))
 			return;
 
 		snd_pcm_stream_lock(substream);
 		/*
-		 * A stream without a sink plays on, see dcpaud_void_start(). One
-		 * suspended for a system sleep is kept: the display drops its sink
-		 * for the sleep, and the stream goes on with the sink connected
-		 * after the wake, see dcpaud_take_kept().
+		 * The sink went, or one came back: an xrun makes userspace prepare
+		 * the stream again, into the void or on the new sink, see
+		 * dcpaud_take_kept(). DISCONNECTED is for a card that is gone:
+		 * ALSA then refuses everything but a close, and PipeWire retries
+		 * on the open PCM for as long as something plays. A stream that
+		 * does not run yet finds out at START.
 		 */
-		if (substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED &&
-		    !cpriv->open_unplugged)
-			WRITE_ONCE(cpriv->kept, true);
-		else if (!cpriv->void_running)
-			snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
+		if (snd_pcm_running(substream))
+			snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
 		snd_pcm_stream_unlock(substream);
 	}
 }

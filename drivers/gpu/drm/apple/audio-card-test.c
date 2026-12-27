@@ -108,16 +108,20 @@ static void dcpaud_disconnect_after_close_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_pcm_open(sub), 0);
 
 	dcpaud_connect(pdev, true);
-	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);
+	/* As if opened with a sink: such a stream ends, here without DMA to stop */
+	cpriv->open_unplugged = false;
+	cpriv->void_running = true;
+	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_RUNNING);
 	dcpaud_disconnect(pdev);
-	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_DISCONNECTED);
+	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_XRUN);
+	KUNIT_EXPECT_FALSE(test, cpriv->void_running);
 
 	/* ALSA leaves runtime attached between .close and detach. */
 	dcpaud_connect(pdev, true);
-	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);
+	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_RUNNING);
 	KUNIT_EXPECT_EQ(test, dcp_pcm_close(sub), 0);
 	dcpaud_disconnect(pdev);
-	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_SETUP);
+	KUNIT_EXPECT_EQ(test, runtime->state, SNDRV_PCM_STATE_RUNNING);
 
 	sub->runtime = NULL;
 	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
