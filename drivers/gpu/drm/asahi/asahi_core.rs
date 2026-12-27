@@ -296,7 +296,7 @@ module! {
         },
         g14_early_second_fragment: u32 {
             default: 0,
-            description: "G13/G14 27.2: publish second render fragment behind a barrier (0: off)",
+            description: "G14 27.2 early second fragment (0: off, 1: on, 2: only its timer)",
         },
         g15_plus_support: i32 {
             default: -1,

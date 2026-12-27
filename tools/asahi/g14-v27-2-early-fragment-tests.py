@@ -13,7 +13,7 @@ Covers order, barrier wire words, retirement, coalesced-notification recheck, fa
 the first render while the second is published (same-round drain, barrier stall into a
 second recovery round naming either the own target or predecessor wait target, second
 tiler fault while first fragment runs, and unrecognized-stamp fail-stop), and teardown
-(stop and sleep_prepare).
+(stop and sleep_prepare). Also recovery with the parameter off and the timer-only control.
 """
 import argparse
 import os
@@ -152,7 +152,7 @@ def build_harness(mutation=None):
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm) -> core::result::Result<mmu::VmBind, PublishError> {'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
-        'early_second_fragment_enabled': extract_item(rt_impl, '    fn early_second_fragment_enabled() -> bool {'),
+        'early_second_fragment': extract_item(rt_impl, '    fn early_second_fragment() -> u32 {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
@@ -235,19 +235,21 @@ def build_harness(mutation=None):
         assert old in rt_methods['recover']
         rt_methods['recover'] = rt_methods['recover'].replace(old, '                                    && false', 1)
     elif mutation == 'early-with-user-timestamps':
-        old = 'let early = Self::early_second_fragment_enabled() && no_timestamps;'
+        old = 'let early = if no_timestamps { Self::early_second_fragment() } else { 0 };'
         assert old in rt_methods['pump']
         rt_methods['pump'] = rt_methods['pump'].replace(
-            old, 'let _ = no_timestamps; let early = Self::early_second_fragment_enabled();', 1
+            old, 'let _ = no_timestamps; let early = Self::early_second_fragment();', 1
         )
     elif mutation == 'no-render-recheck':
-        old1 = '        if early_predecessor.is_some() && self.healthy() {'
-        old2 = """            && state.rendering.iter().any(|flight| {
-                flight.predecessor_fragment_stamp.is_some() || flight.doomed.is_some()
-            })"""
+        old1 = '        if recheck_live && self.healthy() {'
+        old2 = '            && state.rendering.iter().any(|flight| flight.recheck)'
         assert old1 in rt_methods['publish_render'] and old2 in rt_methods['service_locked']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old1, '        if false {', 1)
         rt_methods['service_locked'] = rt_methods['service_locked'].replace(old2, '            && false', 1)
+    elif mutation == 'narrow-drain-when-off':
+        old = 'stopped: if early {'
+        assert old in rt_methods['blame']
+        rt_methods['blame'] = rt_methods['blame'].replace(old, 'stopped: if true {', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -282,8 +284,14 @@ static FAKE_NOW_NS: AtomicI64 = AtomicI64::new(0);
 fn reset_clock() {{ FAKE_NOW_NS.store(0, Ordering::SeqCst); }}
 fn advance_clock_ms(ms: i64) {{ FAKE_NOW_NS.fetch_add(ms * 1_000_000, Ordering::SeqCst); }}
 
+pub static ONCE_LOGS: AtomicUsize = AtomicUsize::new(0);
+
 pub mod kernel {{
     use super::*;
+    macro_rules! do_once_lite {{
+        ($($e:tt)*) => {{ {{ crate::ONCE_LOGS.fetch_add(1, Ordering::SeqCst); $($e)* }} }};
+    }}
+    pub(crate) use do_once_lite;
     pub mod time {{
         use super::*;
         #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -966,6 +974,7 @@ struct RenderFlight {{
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
     predecessor_fragment_stamp: Option<event::EventValue>,
+    recheck: bool,
     tiler_target: u32,
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
@@ -1119,8 +1128,12 @@ fn rd32(buf: &[u8], at: usize) -> u32 {{ u32::from_le_bytes(buf[at..at + 4].try_
 fn rd64(buf: &[u8], at: usize) -> u64 {{ u64::from_le_bytes(buf[at..at + 8].try_into().unwrap()) }}
 
 fn setup_two_early_renders() -> (Arc<Runtime>, Arc<AtomicBool>, Arc<StdMutex<Vec<i64>>>, mmu::Vm, Arc<render::QueueRender>, Arc<Packet>, Arc<Packet>) {{
+    setup_two_renders(1)
+}}
+
+fn setup_two_renders(mode: u32) -> (Arc<Runtime>, Arc<AtomicBool>, Arc<StdMutex<Vec<i64>>>, mmu::Vm, Arc<render::QueueRender>, Arc<Packet>, Arc<Packet>) {{
     reset_clock();
-    module_parameters::g14_early_second_fragment.set(1);
+    module_parameters::g14_early_second_fragment.set(mode);
     let (rt, armed_now, armed_delays) = Runtime::new();
     let vm = mmu::Vm::new(1);
     let q = render::QueueRender::new();
@@ -1161,7 +1174,9 @@ fn test_default_off_defers_second_fragment() {{
 }}
 
 fn test_early_publish_order_and_barrier_wire_words() {{
+    let before = ONCE_LOGS.load(Ordering::SeqCst);
     let (rt, _, _, _, _, _, _) = setup_two_early_renders();
+    assert_eq!(ONCE_LOGS.load(Ordering::SeqCst), before + 1, "dmesg must show early publication");
     let g = rt.state.lock();
     let s = g.as_ref().unwrap();
     assert_eq!(s.rendering.len(), 2);
@@ -1514,58 +1529,73 @@ fn test_teardown_and_sleep_with_two_early_renders() {{
     assert_eq!(r2.outcome(), Some(Err(ENODEV)));
     assert!(!r1.guard_released.load(Ordering::SeqCst));
     assert!(!r2.guard_released.load(Ordering::SeqCst));
+}}
 
-    // Single doomed render with parameter OFF: tiler stops in round 1 while fragment still
-    // waits on OWN_BARRIER; recheck must stay armed until round 2 drains the fragment.
+fn one_render_with_stopped_tiler(fragment_leaves: bool) -> (Arc<Runtime>, Arc<AtomicBool>, Arc<Packet>) {{
     reset_clock();
     module_parameters::g14_early_second_fragment.set(0);
     let (rt, armed_now, _) = Runtime::new();
-    let vm = mmu::Vm::new(1);
-    let q = render::QueueRender::new();
-    let r1 = Packet::render(vm.clone(), q.clone(), FB, NO_TS);
-    let r1_next = Packet::render(mmu::Vm::new(2), render::QueueRender::new(), FB, NO_TS);
+    let r1 = Packet::render(mmu::Vm::new(1), render::QueueRender::new(), FB, NO_TS);
     assert_eq!(rt.submit(r1.clone()), Ok(()));
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
-        assert_eq!(s.rendering.len(), 1);
         let ta1 = s.rendering[0].tiler_target;
-        let ta1_stamp = s.rendering[0].stamps[TILER].raw();
+        let FragmentFlight::Published(fs1) = s.rendering[0].fragment else {{ panic!(); }};
         s.root.trigger_recovery(
             FirmwareEvent::Fault,
             RecoveryScript {{
                 generation: 1,
-                snapshot: [(0x9, ta1_stamp), (0, 0), (0, 0), (0, 0)],
-                retire_on_resume: [Some(ta1), None],
+                snapshot: [(0x9, s.rendering[0].stamps[TILER].raw()), (0, 0), (0, 0), (0, 0)],
+                retire_on_resume: [Some(ta1), fragment_leaves.then_some(fs1)],
                 stamp_on_resume: [None, None],
             }},
         );
     }}
     rt.service();
-    assert!(rt.healthy(), "round 1 must drain stopped tiler without waiting on unstopped fragment");
-    assert!(armed_now.load(Ordering::SeqCst), "recheck must stay armed while doomed render remains");
-    assert_eq!(r1.outcome(), None);
-    // Round 2 stops R1's fragment, letting R1 retire and a new render publish cleanly.
+    (rt, armed_now, r1)
+}}
+
+fn test_off_recovery_waits_for_the_whole_render() {{
+    // Without an early fragment the drain waits for both stages of every doomed render.
+    let (rt, armed_now, r1) = one_render_with_stopped_tiler(true);
+    assert!(rt.healthy());
+    assert_eq!(r1.outcome(), Some(Err(EIO)));
+    assert!(!armed_now.load(Ordering::SeqCst), "off: recovery must not arm the recheck timer");
+
+    let (rt, armed_now, r1) = one_render_with_stopped_tiler(false);
+    assert!(!rt.healthy(), "off: a fragment that never leaves must fail the drain");
+    assert_eq!(r1.outcome(), Some(Err(ETIMEDOUT)));
+    assert!(!armed_now.load(Ordering::SeqCst));
+}}
+
+fn test_timer_only_control() {{
+    let before = ONCE_LOGS.load(Ordering::SeqCst);
+    let (rt, armed_now, _, _, _, r1, r2) = setup_two_renders(2);
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
-        let FragmentFlight::Published(fs1) = s.rendering[0].fragment else {{ panic!(); }};
-        let fs1_stamp = s.rendering[0].stamps[FRAGMENT].raw();
-        s.root.trigger_recovery(
-            FirmwareEvent::Timeout {{ slot: 11 }},
-            RecoveryScript {{
-                generation: 2,
-                snapshot: [(0x1, fs1_stamp), (0, 0), (0, 0), (0, 0)],
-                retire_on_resume: [None, Some(fs1)],
-                stamp_on_resume: [None, None],
-            }},
-        );
+        assert!(matches!(s.rendering[1].fragment, FragmentFlight::Pending(_)));
+        assert_eq!(s.rendering[1].predecessor_fragment_stamp, None);
+        assert_eq!(*s.root.check_render_calls.lock().unwrap(), vec![false, false]);
+        assert!(armed_now.load(Ordering::SeqCst), "2: publication must arm the recheck timer");
     }}
     rt.service();
-    assert!(rt.healthy());
-    assert_eq!(r1.outcome(), Some(Err(EIO)));
-    assert_eq!(rt.submit(r1_next.clone()), Ok(()));
-    assert_eq!(rt.state.lock().as_ref().unwrap().rendering.len(), 1);
+    assert!(armed_now.load(Ordering::SeqCst), "2: service must keep the recheck timer armed");
+    for packet in [&r1, &r2] {{
+        {{
+            let g = rt.state.lock();
+            let s = g.as_ref().unwrap();
+            let f = &s.rendering[0];
+            let FragmentFlight::Published(fs) = f.fragment else {{ panic!("fragment not published"); }};
+            s.root.complete_render(TILER, f.tiler_target, f.stamps[TILER].raw());
+            s.root.complete_render(FRAGMENT, fs, f.stamps[FRAGMENT].raw());
+        }}
+        rt.service();
+        assert_eq!(packet.outcome(), Some(Ok(())));
+    }}
+    assert!(!armed_now.load(Ordering::SeqCst));
+    assert_eq!(ONCE_LOGS.load(Ordering::SeqCst), before, "2 publishes nothing early");
 }}
 
 fn main() {{
@@ -1579,7 +1609,9 @@ fn main() {{
     test_second_tiler_fault_while_first_fragment_runs();
     test_unrecognized_stamp_still_fail_stops();
     test_teardown_and_sleep_with_two_early_renders();
-    println!("g14-v27-2-early-fragment-tests: all 10 cases passed");
+    test_off_recovery_waits_for_the_whole_render();
+    test_timer_only_control();
+    println!("g14-v27-2-early-fragment-tests: all 12 cases passed");
 }}
 '''
 

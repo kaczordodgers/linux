@@ -1121,7 +1121,7 @@ ASAHI_TESTS = {
     'g14-v27-2-early-fragment-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-fs-barrier', 'wait-all-doomed-renders',
                                    'no-predecessor-stamp-match', 'early-with-user-timestamps',
-                                   'no-render-recheck'), out()),
+                                   'no-render-recheck', 'narrow-drain-when-off'), out()),
     'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),

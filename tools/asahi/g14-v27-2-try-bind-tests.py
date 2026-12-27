@@ -141,7 +141,7 @@ def build_harness(mutation=None):
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
         'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
-        'early_second_fragment_enabled': extract_item(rt_impl, '    fn early_second_fragment_enabled() -> bool {'),
+        'early_second_fragment': extract_item(rt_impl, '    fn early_second_fragment() -> u32 {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
@@ -274,6 +274,8 @@ pub const GFP_KERNEL: GfpKernel = GfpKernel;
 
 pub mod kernel {{
     pub use crate::container_of;
+    macro_rules! do_once_lite {{ ($($e:tt)*) => {{ {{ $($e)* }} }}; }}
+    pub(crate) use do_once_lite;
     pub mod alloc {{
         use crate::{{Error, ENOMEM}};
         #[derive(Copy, Clone, Debug)]
@@ -1218,6 +1220,7 @@ struct RenderFlight {{
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
     predecessor_fragment_stamp: Option<event::EventValue>,
+    recheck: bool,
     tiler_target: u32,
     fragment: FragmentFlight,
     started: Instant<Monotonic>,

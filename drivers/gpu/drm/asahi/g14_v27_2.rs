@@ -852,6 +852,8 @@ struct RenderFlight {
     stamps: [event::EventValue; 2],
     /// Predecessor fragment stamp awaited by an early-published fragment barrier.
     predecessor_fragment_stamp: Option<event::EventValue>,
+    /// Keeps the recheck timer armed while this render is live (`g14_early_second_fragment`).
+    recheck: bool,
     tiler_target: u32,
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
@@ -863,13 +865,15 @@ struct RenderFlight {
 /// still be running; the preceding render has reached its tiler retirement.
 const RENDER_DATA_MASTERS: usize = 2;
 
-/// Queue targets the firmware's recovery snapshot actually stopped in a round, so the
-/// recovery drain waits only for stopped work to leave its queue.
+/// What the recovery drain waits to leave its queue.
 #[derive(Clone, Copy)]
 enum StoppedDrain {
     /// The stopped compute command's queue ordinal.
     Compute(u64),
-    /// The furthest stopped queue target per render data master (`TILER`, `FRAGMENT`).
+    /// Every doomed render, both stages.
+    AllRenders,
+    /// With an early-published fragment: only the furthest target the snapshot stopped per
+    /// render data master (`TILER`, `FRAGMENT`).
     Render([Option<u32>; 2]),
 }
 
@@ -1625,8 +1629,10 @@ impl Runtime {
         false
     }
 
-    fn early_second_fragment_enabled() -> bool {
-        crate::module_parameters::g14_early_second_fragment.value() != 0
+    /// 1 publishes a second render's fragment early; 2 only runs the recheck timer that comes
+    /// with it, so that a measurement can tell the two apart; anything else is off.
+    fn early_second_fragment() -> u32 {
+        crate::module_parameters::g14_early_second_fragment.value()
     }
 
     /// Overlap a render's tiler with the preceding fragment only on the same
@@ -1664,7 +1670,7 @@ impl Runtime {
                 state.waiting_ring = None;
                 return;
             }
-            let (predecessor, early_fragment) = if let Some(previous) = state.rendering.last() {
+            let (predecessor, early) = if let Some(previous) = state.rendering.last() {
                 let Command::Render { command, .. } = command else { return; };
                 let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                 let same_queue = previous.packet.render_queue.as_ref()
@@ -1683,7 +1689,7 @@ impl Runtime {
                     Ok(true) => {
                         let no_timestamps = previous.packet
                             .render_timestamp_addresses(previous.index) == [[0; 2]; 2];
-                        let early = Self::early_second_fragment_enabled() && no_timestamps;
+                        let early = if no_timestamps { Self::early_second_fragment() } else { 0 };
                         (Some(previous.stamps[FRAGMENT]), early)
                     }
                     Ok(false) => return,
@@ -1692,7 +1698,7 @@ impl Runtime {
                         return;
                     }
                 }
-            } else { (None, false) };
+            } else { (None, 0) };
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
                 Ok(Some(slots)) => slots,
@@ -1722,7 +1728,7 @@ impl Runtime {
                     self.publish_compute(state, &packet, index, control, last, slots[0]),
                 Command::Render { command, usc } =>
                     self.publish_render(state, &packet, index, &command, usc, last, slots,
-                                        predecessor, early_fragment),
+                                        predecessor, early),
             };
             match result {
                 Ok(()) => {
@@ -1825,10 +1831,11 @@ impl Runtime {
     fn publish_render(
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         command: &crate::m3::agx_uapi::UapiRenderCommand, usc: u64, last: bool, slots: [usize; 2],
-        predecessor: Option<event::EventValue>, early_fragment: bool,
+        predecessor: Option<event::EventValue>, early: u32,
     ) -> core::result::Result<(), PublishError> {
         let queue = packet.render_queue.as_ref().ok_or(EINVAL)?;
-        let early_predecessor = predecessor.filter(|_| early_fragment);
+        let early_predecessor = predecessor.filter(|_| early == 1);
+        let recheck_live = predecessor.is_some() && matches!(early, 1 | 2);
         state.root.check_render(early_predecessor.is_some())?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let scene = queue.prepare(command, usc, predecessor.is_some())?
@@ -1888,7 +1895,7 @@ impl Runtime {
         // predecessor retires; when `g14_early_second_fragment` is enabled and the predecessor
         // has no deferred user timestamps, publish the fragment behind an opcode-4 barrier on
         // the predecessor's fragment stamp.
-        let fs_post = if predecessor.is_some() && !early_fragment {
+        let fs_post = if predecessor.is_some() && early_predecessor.is_none() {
             None
         } else {
             match state.root.stage_render(
@@ -1906,6 +1913,7 @@ impl Runtime {
         let flight = RenderFlight {
             packet: packet.clone(), index, last, bind, scene, slots, stamps,
             predecessor_fragment_stamp: early_predecessor,
+            recheck: recheck_live,
             tiler_target: ta_post.target(),
             fragment: fs_post.as_ref().map_or(
                 FragmentFlight::Pending([fs_work[1], fs_work[2]]),
@@ -1943,7 +1951,12 @@ impl Runtime {
                 break;
             }
         }
-        if early_predecessor.is_some() && self.healthy() {
+        if early_predecessor.is_some() {
+            kernel::do_once_lite! {
+                dev_info!(self.dev, "GPU: published a second render fragment early\n")
+            }
+        }
+        if recheck_live && self.healthy() {
             if let (Some(head), Some(recheck)) = (state.rendering.first(), &mut state.recheck) {
                 let delay = g14_v27_2_abi::compute_recheck_ns(head.started.elapsed().as_nanos());
                 recheck.arm(Delta::from_nanos(delay));
@@ -2162,6 +2175,9 @@ impl Runtime {
                 for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
                 let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
+                // Without an early-published fragment all doomed work leaves with the stopped work.
+                let early = state.rendering.iter()
+                    .any(|flight| flight.predecessor_fragment_stamp.is_some());
                 let targets = [
                     stopped_render_dm[TILER]
                         .and_then(|i| state.rendering.get(i))
@@ -2176,7 +2192,8 @@ impl Runtime {
                 if targets == [None, None] { return Err(EIO); }
                 Blamed { owner: flight.packet.owner,
                          stamps: [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()],
-                         stopped: StoppedDrain::Render(targets) }
+                         stopped: if early { StoppedDrain::Render(targets) }
+                                  else { StoppedDrain::AllRenders } }
             }
             Stopped::Compute(stamp) => {
                 let flights = state.inflight.iter().map(|f| (f.stamp.raw(), f.ordinal));
@@ -2232,12 +2249,26 @@ impl Runtime {
         }
     }
 
-    /// Whether the stopped work has left its queue: the stopped render stages, or the compute
-    /// command at `ordinal`. Later commands on the same queue (including an early-published
-    /// second fragment blocked behind a stopped predecessor's barrier) were not stopped in this
-    /// round and retire failed through the normal path or their own recovery round.
+    /// Whether the stopped work has left its queue: the doomed renders, or the compute command
+    /// at `ordinal` (its packet's later commands run normally and are failed as they retire).
+    /// An early-published second fragment can stay blocked behind a stopped predecessor's
+    /// barrier: then only the stages stopped in this round count, and the rest retires failed
+    /// through the normal path or its own recovery round.
     fn doomed_retired(&self, state: &mut State, stopped: StoppedDrain) -> Result<bool> {
         match stopped {
+            StoppedDrain::AllRenders => {
+                for flight in state.rendering.iter().filter(|flight| flight.doomed.is_some()) {
+                    if !state.root.render_retired(TILER, flight.tiler_target)? {
+                        return Ok(false);
+                    }
+                    if let FragmentFlight::Published(target) = flight.fragment {
+                        if !state.root.render_retired(FRAGMENT, target)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
             StoppedDrain::Render(targets) => {
                 for dm in [TILER, FRAGMENT] {
                     if let Some(target) = targets[dm] {
@@ -2716,12 +2747,10 @@ impl Runtime {
         self.pump(state);
         // When an early-published fragment sits on the shared fragment queue at depth >= 2,
         // the firmware can coalesce completion notifications on that slot just as on compute.
-        // Keep the recheck timer armed while any early-published or doomed render remains live.
+        // Keep the recheck timer armed while such a render remains live.
         if self.healthy()
             && state.inflight.is_empty()
-            && state.rendering.iter().any(|flight| {
-                flight.predecessor_fragment_stamp.is_some() || flight.doomed.is_some()
-            })
+            && state.rendering.iter().any(|flight| flight.recheck)
         {
             if let (Some(head), Some(recheck)) = (state.rendering.first(), &mut state.recheck) {
                 let delay = g14_v27_2_abi::compute_recheck_ns(head.started.elapsed().as_nanos());
