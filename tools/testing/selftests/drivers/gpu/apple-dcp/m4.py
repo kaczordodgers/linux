@@ -1100,6 +1100,262 @@ int main(void)
 '''
 
 
+def ext_suspend_d572(root):
+    """External DCP suspend must catch a D572(1) arriving during RTKit RX flush
+    or during A500/drain inside iomfb_m4_ext_stop(), before advancing ext_pm_epoch."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    d572_block = block(backend, '\tif (method == 572 && input_size == 4 && output_size == 4) {')
+    busy_helper = (block(backend, 'static const char *iomfb_m4_ext_suspend_busy(')
+                   if 'iomfb_m4_ext_suspend_busy(' in backend else '')
+    return PREFIX + r'''
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_load_acquire(p) (*(p))
+#define dev_dbg(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_err(d,...) ((void)(d),(void)fprintf(stderr,__VA_ARGS__))
+#define lockdep_assert_held(l) ((void)(l))
+#define mutex_lock(m) do { assert(!*(m)); *(m) = 1; } while (0)
+#define mutex_unlock(m) do { assert(*(m)); *(m) = 0; } while (0)
+#define cancel_delayed_work_sync(w) ((void)(w))
+#define wake_up_all(w) ((void)(w))
+#define spin_lock_irqsave(p,f) do { (void)(p); (f)=0; } while(0)
+#define spin_unlock_irqrestore(p,f) do { (void)(p); (void)(f); } while(0)
+#define DCP_M4_EXT_IDLE_DELAY_MS 1000
+#define DCP_M4_EXT_AFK_SLOTS 33
+#define PM_SUSPEND_TO_IDLE 1
+#define PM_SUSPEND_MEM 3
+typedef struct { int v; } atomic_t;
+static int atomic_read(const atomic_t *a) { return a->v; }
+static void atomic_inc(atomic_t *a) { a->v++; }
+typedef u32 __le32;
+typedef int64_t s64;
+typedef s64 ktime_t;
+static void reinit_completion(int *c) { *c = 0; }
+static ktime_t clock_ns;
+static ktime_t ktime_get(void) { return clock_ns += 1000; }
+static s64 ktime_us_delta(ktime_t later, ktime_t earlier) { return (later - earlier) / 1000; }
+struct device_node { int unused; };
+struct device { struct device_node *of_node; };
+struct apple_rtkit { int unused; };
+struct apple_dart_cio { int unused; };
+struct apple_dcp_afkep { int unused; };
+struct iomfb_m4;
+struct apple_dcp { struct iomfb_m4 *v26_6; bool t8132_release_late; struct apple_dcp_afkep *dptxep; };
+struct dcp_m4_runtime {
+    struct iomfb_m4 *dcp;
+    unsigned head, count;
+    int received;
+    bool done, ext_qn, qualified, ext_sleeping;
+    bool ext_restore_pending, ext_restore_dart;
+    unsigned ext_local_calls;
+    int ext_call_epoch, cb_pm;
+};
+struct iomfb_m4 {
+    struct apple_dcp *owner;
+    struct device *dev;
+    struct apple_rtkit *rtkit;
+    struct dcp_m4_runtime *runtime;
+    struct apple_dcp_afkep *probe_ep[32];
+    struct apple_dart_cio *ext_darts[2];
+    void *ext_avserv;
+    int lock, state_lock, error;
+    int ext_idle_work, gate_work, backlight_work, ext_settle_wq;
+    struct { unsigned calls; } transaction;
+    struct { u64 dva; } active_frame;
+    void *active_fb;
+    bool external, gated, gate_capable, display_off, powered_off;
+    bool ext_stopped, ext_idle_stopped, ext_idle_armed, ext_idle_stopping;
+    bool ext_dart_down, ext_dart_since_sleep, ext_dart_lost;
+    unsigned ext_idle_delay_ms;
+    atomic_t ext_pm_epoch;
+    u64 gate_cycles;
+    s64 gate_off_us;
+};
+static int pm_suspend_target_state;
+static unsigned power_gate_ms;
+static unsigned idle_arm_calls, rtkit_idle_calls, dart_off_calls, pmgr_off_calls;
+static bool inject_d572_in_flush, inject_d572_in_a500, inject_d572_in_drain;
+static struct dcp_m4_runtime *g_r;
+static struct device_node *of_get_child_by_name(const struct device_node *n, const char *s)
+{ (void)n; (void)s; return NULL; }
+static void of_node_put(struct device_node *n) { (void)n; }
+static int apple_dart_dcp_dispext_state(struct device_node *n) { (void)n; return 0; }
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *d, unsigned ms)
+{ (void)ms; lockdep_assert_held(&d->lock); d->ext_idle_armed = true; idle_arm_calls++; }
+static int handle_d572(struct dcp_m4_runtime *r, bool remote, const u8 *input,
+                       u32 input_size, u32 output_size)
+{
+    int method = 572;
+''' + d572_block + r'''
+    return -EINVAL;
+}
+static void fire_d572(struct dcp_m4_runtime *r, bool remote, bool on)
+{
+    u8 in[4] = { on ? 1 : 0, 0, 0, 0 };
+    assert(handle_d572(r, remote, in, sizeof(in), 4) == 0);
+}
+static void dcp_m4_failed(struct iomfb_m4 *d, int err) { if (!d->error) d->error = err; }
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r) { (void)r; return 0; }
+static int dcp_m4_runtime_call(struct dcp_m4_runtime *r, unsigned method, bool remote,
+    const void *in, u32 in_size, void *out, u32 out_size)
+{
+    (void)in; (void)in_size; (void)out; (void)out_size;
+    assert(method == 500 && !remote);
+    r->ext_local_calls++;
+    r->ext_call_epoch = atomic_read(&r->dcp->ext_pm_epoch);
+    if (inject_d572_in_a500) {
+        r->cb_pm = r->ext_call_epoch;
+        fire_d572(r, false, true);
+    }
+    r->ext_local_calls--;
+    return 0;
+}
+static int dcp_m4_runtime_drain(struct dcp_m4_runtime *r, unsigned n)
+{
+    (void)n;
+    if (inject_d572_in_drain) {
+        r->cb_pm = atomic_read(&r->dcp->ext_pm_epoch);
+        fire_d572(r, true, true);
+    }
+    return 0;
+}
+static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r) { (void)r; }
+static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *d, unsigned *n) { (void)d; *n = DCP_M4_EXT_AFK_SLOTS; return 0; }
+static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *d, unsigned n, bool u) { (void)d; (void)n; (void)u; return 0; }
+static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *d) { (void)d; return 0; }
+static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *d) { (void)d; }
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d, bool allow) { (void)d; (void)allow; return 0; }
+static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *d, bool replay) { (void)d; (void)replay; }
+static void iomfb_m4_ext_afk_discard_rx(struct iomfb_m4 *d) { (void)d; }
+static void afk_compact_orphans_drop(struct apple_dcp_afkep *e) { (void)e; }
+static int apple_rtkit_idle(struct apple_rtkit *r) { (void)r; rtkit_idle_calls++; return 0; }
+static void apple_rtkit_hold_rx(struct apple_rtkit *r) { (void)r; }
+static void apple_rtkit_resume_rx(struct apple_rtkit *r) { (void)r; }
+static int apple_rtkit_poll(struct apple_rtkit *r) { (void)r; return 0; }
+static int iomfb_m4_cpu_run(struct iomfb_m4 *d, bool run) { (void)d; (void)run; return 0; }
+static int iomfb_m4_cpu_start(void *d) { return iomfb_m4_cpu_run(d, true); }
+static int apple_rtkit_wake_retained(struct apple_rtkit *r, int (*start)(void *), void *ctx)
+{ (void)r; return start(ctx); }
+static void apple_rtkit_flush_rx(struct apple_rtkit *r)
+{
+    (void)r;
+    if (inject_d572_in_flush && g_r) {
+        g_r->cb_pm = atomic_read(&g_r->dcp->ext_pm_epoch);
+        fire_d572(g_r, true, true);
+    }
+}
+static int iomfb_m4_ext_reset_finish(struct iomfb_m4 *d) { (void)d; return 0; }
+static int apple_pmgr_ps_consumer_check(struct device *d) { (void)d; return 0; }
+static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; pmgr_off_calls++; return 0; }
+static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; return 0; }
+static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return true; }
+static int apple_dart_cio_prepare(struct apple_dart_cio *d) { (void)d; return 0; }
+static int apple_dart_cio_prepare_runtime(struct apple_dart_cio *d) { (void)d; return 0; }
+static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) { (void)d; dart_off_calls++; return 0; }
+static int apple_dart_cio_on(struct apple_dart_cio *d) { (void)d; return 0; }
+static int apple_dart_cio_finish(struct apple_dart_cio *d) { (void)d; return 0; }
+static bool pm_suspend_via_firmware(void) { return false; }
+static void iomfb_m4_power_gate(struct iomfb_m4 *d) { (void)d; }
+static int dcp_m4_set_power_state(struct iomfb_m4 *d, bool on) { (void)d; (void)on; return 0; }
+''' + block(backend, 'static int iomfb_m4_ext_stop(') + '\n' + busy_helper + '\n' + block(backend, 'int iomfb_m4_suspend(') + r'''
+int main(void)
+{
+    struct device dev = {0};
+    struct apple_rtkit rtk = {0};
+    struct apple_dart_cio darts[2] = {{0}};
+    struct apple_dcp owner = {0};
+    struct dcp_m4_runtime r = {0};
+    struct iomfb_m4 dcp = {0};
+
+    owner.v26_6 = &dcp;
+    r.dcp = &dcp;
+    g_r = &r;
+
+    /* Case A: D572(1) dispatched during apple_rtkit_flush_rx() must refuse sleep. */
+    memset(&dcp, 0, sizeof(dcp));
+    memset(&r, 0, sizeof(r));
+    dcp.owner = &owner; dcp.dev = &dev; dcp.rtkit = &rtk; dcp.runtime = &r;
+    dcp.ext_darts[0] = &darts[0]; dcp.ext_darts[1] = &darts[1];
+    dcp.external = true; dcp.ext_dart_down = true;
+    r.dcp = &dcp; r.done = true;
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    idle_arm_calls = rtkit_idle_calls = dart_off_calls = pmgr_off_calls = 0;
+    inject_d572_in_flush = true; inject_d572_in_a500 = inject_d572_in_drain = false;
+    assert(iomfb_m4_suspend(&owner) == -EBUSY);
+    assert(!dcp.ext_stopped && !dcp.ext_dart_down && !dcp.ext_dart_since_sleep);
+    assert(atomic_read(&dcp.ext_pm_epoch) == 0);
+    assert(idle_arm_calls == 1 && rtkit_idle_calls == 0 && dart_off_calls == 0 && pmgr_off_calls == 0);
+
+    /* Case B1: First deep sleep (epoch 0), D572(1) arrives during drain inside ext_stop(). */
+    memset(&dcp, 0, sizeof(dcp));
+    memset(&r, 0, sizeof(r));
+    dcp.owner = &owner; dcp.dev = &dev; dcp.rtkit = &rtk; dcp.runtime = &r;
+    dcp.ext_darts[0] = &darts[0]; dcp.ext_darts[1] = &darts[1];
+    dcp.external = true; dcp.ext_dart_down = true;
+    r.dcp = &dcp; r.done = true;
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    idle_arm_calls = rtkit_idle_calls = dart_off_calls = pmgr_off_calls = 0;
+    inject_d572_in_flush = inject_d572_in_a500 = false; inject_d572_in_drain = true;
+    assert(iomfb_m4_suspend(&owner) == -EBUSY);
+    assert(!dcp.ext_stopped && !dcp.ext_dart_down && !dcp.ext_dart_since_sleep);
+    assert(atomic_read(&dcp.ext_pm_epoch) == 0);
+    assert(idle_arm_calls == 1 && rtkit_idle_calls == 0 && dart_off_calls == 0 && pmgr_off_calls == 0);
+
+    /* Case B2: Second deep sleep (epoch 2), nested D572(1) during A500 inside ext_stop(). */
+    memset(&dcp, 0, sizeof(dcp));
+    memset(&r, 0, sizeof(r));
+    dcp.owner = &owner; dcp.dev = &dev; dcp.rtkit = &rtk; dcp.runtime = &r;
+    dcp.ext_darts[0] = &darts[0]; dcp.ext_darts[1] = &darts[1];
+    dcp.external = true; dcp.ext_dart_down = true;
+    dcp.ext_pm_epoch.v = 2;
+    r.dcp = &dcp; r.done = true;
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    idle_arm_calls = rtkit_idle_calls = dart_off_calls = pmgr_off_calls = 0;
+    inject_d572_in_flush = inject_d572_in_drain = false; inject_d572_in_a500 = true;
+    assert(iomfb_m4_suspend(&owner) == -EBUSY);
+    assert(!dcp.ext_stopped && !dcp.ext_dart_down && !dcp.ext_dart_since_sleep);
+    assert(atomic_read(&dcp.ext_pm_epoch) == 2);
+    assert(idle_arm_calls == 1 && rtkit_idle_calls == 0 && dart_off_calls == 0 && pmgr_off_calls == 0);
+
+    /* Case C: Quiet deep sleep succeeds, stops dcpext, and latches odd epoch + dart_down. */
+    memset(&dcp, 0, sizeof(dcp));
+    memset(&r, 0, sizeof(r));
+    dcp.owner = &owner; dcp.dev = &dev; dcp.rtkit = &rtk; dcp.runtime = &r;
+    dcp.ext_darts[0] = &darts[0]; dcp.ext_darts[1] = &darts[1];
+    dcp.external = true; dcp.ext_dart_down = true;
+    dcp.ext_pm_epoch.v = 2;
+    r.dcp = &dcp; r.done = true;
+    pm_suspend_target_state = PM_SUSPEND_MEM;
+    idle_arm_calls = rtkit_idle_calls = dart_off_calls = pmgr_off_calls = 0;
+    inject_d572_in_flush = inject_d572_in_a500 = inject_d572_in_drain = false;
+    assert(iomfb_m4_suspend(&owner) == 0);
+    assert(dcp.ext_stopped && dcp.ext_dart_down && dcp.ext_dart_since_sleep);
+    assert(atomic_read(&dcp.ext_pm_epoch) == 3);
+    assert(idle_arm_calls == 0 && rtkit_idle_calls == 1 && dart_off_calls == 2 && pmgr_off_calls == 1);
+
+    /* Case D: Quiet s2idle succeeds without stopping dcpext, and latches odd epoch. */
+    memset(&dcp, 0, sizeof(dcp));
+    memset(&r, 0, sizeof(r));
+    dcp.owner = &owner; dcp.dev = &dev; dcp.rtkit = &rtk; dcp.runtime = &r;
+    dcp.ext_darts[0] = &darts[0]; dcp.ext_darts[1] = &darts[1];
+    dcp.external = true; dcp.ext_dart_down = true;
+    r.dcp = &dcp; r.done = true;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    idle_arm_calls = rtkit_idle_calls = dart_off_calls = pmgr_off_calls = 0;
+    assert(iomfb_m4_suspend(&owner) == 0);
+    assert(!dcp.ext_stopped && dcp.ext_dart_down && dcp.ext_dart_since_sleep);
+    assert(atomic_read(&dcp.ext_pm_epoch) == 1);
+    assert(idle_arm_calls == 0 && rtkit_idle_calls == 0 && dart_off_calls == 0 && pmgr_off_calls == 0);
+
+    puts("PASS ext suspend D572 flush/A500/drain guard and epoch ordering");
+    return 0;
+}
+'''
+
+
 def ext_qualify(root):
     """An external DCP runs the full checks (its firmware DART walk) until one
     passes once it has started and runs, then only the failure latch, as the

@@ -107,6 +107,7 @@ def main():
         ('m4', 'm4-no-swap-seq', m4.no_swap_seq, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-power-gate', m4.gate, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-wake', m4.ext_wake, ((),), ('-Wno-unused-function',)),
+        ('m4', 'm4-ext-suspend-d572', m4.ext_suspend_d572, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-ext-qualify', m4.ext_qualify, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-dart-consumer', m4.dart, ((),), ('-Wno-unused-function',)),
         ('m4', 'm4-panel-timing', m4.timing, ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),

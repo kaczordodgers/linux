@@ -7600,6 +7600,22 @@ bool iomfb_m4_sleep_stopped(struct apple_dcp *owner)
 	return stopped;
 }
 
+static const char *iomfb_m4_ext_suspend_busy(struct iomfb_m4 *dcp)
+{
+	lockdep_assert_held(&dcp->lock);
+
+	if (dcp->ext_stopped || !dcp->runtime)
+		return NULL;
+	/* Pairs with the release store of r->done in startup. */
+	if (!smp_load_acquire(&dcp->runtime->done))
+		return NULL;
+	if (!READ_ONCE(dcp->ext_dart_down))
+		return "the display DART is on (last D572 was 1)";
+	if (dcp->runtime->ext_qn)
+		return "a swap is under way";
+	return NULL;
+}
+
 /* apple-drm, a consumer of this device, has blanked the panel before this. */
 int iomfb_m4_suspend(struct apple_dcp *owner)
 {
@@ -7612,27 +7628,20 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 	 * sleep is refused, and the outputs are restored after it.
 	 */
 	if (dcp && dcp->external) {
+		const char *why;
 		bool stopped;
 
 		cancel_delayed_work_sync(&dcp->ext_idle_work);
 		mutex_lock(&dcp->lock);
 		dcp->ext_idle_armed = false;
 		stopped = dcp->ext_stopped;
-		/* Pairs with the release store of r->done in startup. */
-		if (!stopped && dcp->runtime && smp_load_acquire(&dcp->runtime->done)) {
-			const char *why = NULL;
-
-			if (!READ_ONCE(dcp->ext_dart_down))
-				why = "the display DART is on (last D572 was 1)";
-			else if (dcp->runtime->ext_qn)
-				why = "a swap is under way";
-			if (why) {
-				dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
-				iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
-				mutex_unlock(&dcp->lock);
-				dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
-				return -EBUSY;
-			}
+		why = iomfb_m4_ext_suspend_busy(dcp);
+		if (why) {
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+			iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			mutex_unlock(&dcp->lock);
+			dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
+			return -EBUSY;
 		}
 		mutex_unlock(&dcp->lock);
 		/*
@@ -7643,11 +7652,20 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		if (!stopped && dcp->rtkit)
 			apple_rtkit_flush_rx(dcp->rtkit);
 		mutex_lock(&dcp->lock);
-		atomic_inc(&dcp->ext_pm_epoch);
-		WRITE_ONCE(dcp->ext_dart_down, true);
-		dcp->ext_dart_since_sleep = true;
+		why = iomfb_m4_ext_suspend_busy(dcp);
+		if (why) {
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+			iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			mutex_unlock(&dcp->lock);
+			dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
+			return -EBUSY;
+		}
 		ret = 0;
-		/* A deep sleep powers it off: stop it first, if it has a session. */
+		/*
+		 * A deep sleep powers it off: stop it first, if it has a
+		 * session, while ext_pm_epoch is still even so a D572(1)
+		 * drained during A500/drain clears ext_dart_down and aborts.
+		 */
 		if (!dcp->ext_stopped && pm_suspend_target_state == PM_SUSPEND_MEM &&
 		    dcp->runtime) {
 			/* Pairs with the release store of r->done in startup. */
@@ -7659,19 +7677,14 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		if (ret) {
 			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
 			iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			mutex_unlock(&dcp->lock);
+			return ret;
 		}
+		atomic_inc(&dcp->ext_pm_epoch);
+		WRITE_ONCE(dcp->ext_dart_down, true);
+		dcp->ext_dart_since_sleep = true;
 		mutex_unlock(&dcp->lock);
-		/*
-		 * The PM core resumes no device whose suspend failed: end the
-		 * sleep's epoch here, as resume would, or no later powerUpDART
-		 * counts as fresh and the output stays dark.
-		 */
-		if (ret) {
-			if (!stopped && dcp->rtkit)
-				apple_rtkit_flush_rx(dcp->rtkit);
-			atomic_inc(&dcp->ext_pm_epoch);
-		}
-		return ret;
+		return 0;
 	}
 	if (!dcp || !dcp->runtime)
 		return -ENODEV;
