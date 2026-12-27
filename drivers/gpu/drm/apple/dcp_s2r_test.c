@@ -38,6 +38,7 @@ struct dcp_s2r_test_ctx {
 	int streams_ret;
 	int power_ret;
 	unsigned int power_calls;
+	unsigned int power_on_calls;
 	bool power_d572;
 	bool power_leaves_call;
 	bool rtkit_crashed;
@@ -1616,6 +1617,180 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 }
 #endif
 
+static int dcp_s2r_test_power_both(struct apple_dcp *dcp, bool on, bool named_calls, bool oob)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	if (on)
+		ctx->power_on_calls++;
+	else
+		ctx->power_calls++;
+	if (ctx->power_d572)
+		dcp_s2r_dart_power(dcp, on ? 1 : 0);
+	return ctx->power_ret;
+}
+
+static void dcp_s2r_test_find_no_darts(struct apple_dcp *dcp)
+{
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static void dcp_s2r_test_restore_pm_flags(void *data)
+{
+	pm_suspend_global_flags = (unsigned int)(uintptr_t)data;
+}
+
+static void dcp_s2r_test_prewarm_cleanup(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	cancel_work_sync(&dcp->s2r_prewarm_work);
+	cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+	cancel_delayed_work_sync(&dcp->dpms_ext_wq);
+	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+	iomfb_queue_stop(dcp);
+}
+
+static struct dcp_s2r_test_ctx *dcp_s2r_prewarm_suspend_setup(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->hw = apple_dcp_hw_t8132_v27;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	KUNIT_ASSERT_TRUE(test, dcp_s2r_capable(dcp));
+	dcp->panel.width_mm = 290;
+	dcp->s2r_refused_off = false;
+	ctx->dev.of_node = NULL;
+	dev_set_drvdata(dcp->dev, dcp);
+
+	iomfb_queue_init(dcp);
+	mutex_init(&dcp->s2r_prewarm_lock);
+	spin_lock_init(&dcp->backlight.lock);
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_test_unused_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_test_unused_work);
+	INIT_DELAYED_WORK(&dcp->dpms_ext_wq, dcp_s2r_test_unused_work);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_s2r_test_unused_work);
+	INIT_DELAYED_WORK(&dcp->backlight.fade_work, dcp_s2r_test_unused_work);
+	INIT_DELAYED_WORK(&dcp->brightness.fade_work, dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->bl_update_wq, dcp_s2r_test_unused_work);
+
+	ctx->power_d572 = true;
+	ctx->power_ret = 0;
+	kunit_activate_static_stub(test, dcp_s2r_power, dcp_s2r_test_power_both);
+	kunit_activate_static_stub(test, dcp_s2r_find_darts, dcp_s2r_test_find_no_darts);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_s2r_test_restore_pm_flags,
+						  (void *)(uintptr_t)pm_suspend_global_flags),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_s2r_test_prewarm_cleanup, dcp),
+			0);
+	pm_suspend_global_flags = PM_SUSPEND_FLAG_FW_SUSPEND;
+
+	return ctx;
+}
+
+/*
+ * After a lid-open wake prewarm lights the panel (s2r_wake_lit = true), a deep
+ * sleep whose quiesce turns the display off (set_power_state(0) + D572(0)) and
+ * then hits a refused idle leaves the display off with s2r_refused_off = true
+ * and presentation paused. dcp_platform_suspend() must clear s2r_wake_lit so
+ * the subsequent DPMS-on calls dcp_s2r_light_running() instead of skipping
+ * power-on with "panel already on".
+ */
+static void dcp_s2r_wake_lit_refused_suspend_dpms_on(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_prewarm_suspend_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->s2r_wake_lit = true;
+	dcp->s2r_wake_lit_at = ktime_get();
+	dcp->dpms_powered_off = false;
+	dcp->iomfb.presentation_paused = false;
+	ctx->idle_ret = -ETIME;
+	ctx->rtkit_crashed = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(dcp->dev), -ETIME);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_refused_off);
+	KUNIT_EXPECT_TRUE(test, dcp->iomfb.presentation_paused);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_wake_lit);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_prewarmed);
+
+	/* If DPMS stays off after the refused sleep, the timeout still runs. */
+	dcp_platform_complete(dcp->dev);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->s2r_prewarm_off_wq));
+
+	/* DPMS on must re-light the running firmware and unpause presentation. */
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->power_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_wake_lit);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_prewarmed);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+
+	/* A crash during quiesce also clears s2r_wake_lit and does not arm timeout. */
+	dcp->s2r_wake_lit = true;
+	dcp->s2r_wake_lit_at = ktime_get();
+	ctx->rtkit_crashed = true;
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(dcp->dev), -ETIME);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_wake_lit);
+	dcp_platform_complete(dcp->dev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->s2r_prewarm_off_wq));
+}
+
+/*
+ * When wake prewarm started firmware without lighting the panel (s2r_prewarmed,
+ * s2r_refused_off, dpms_powered_off all set), a refused suspend must not drop
+ * s2r_prewarmed or its complete() timeout, and DPMS-on via s2r_refused_off must
+ * clear dpms_powered_off once it lights the panel.
+ */
+static void dcp_s2r_prewarmed_refused_off_clears_dpms_powered_off(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_prewarm_suspend_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->s2r_prewarmed = true;
+	dcp->s2r_refused_off = true;
+	dcp->dpms_powered_off = true;
+	dcp->iomfb.presentation_paused = true;
+	ctx->idle_ret = -ETIME;
+	ctx->rtkit_crashed = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(dcp->dev), -ETIME);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_prewarmed);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_refused_off);
+	KUNIT_EXPECT_TRUE(test, dcp->dpms_powered_off);
+
+	dcp_platform_complete(dcp->dev);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->s2r_prewarm_off_wq));
+	cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+
+	/*
+	 * After s2r_prewarm_off_work() clears s2r_prewarmed and its stop is
+	 * refused, DPMS-on takes the s2r_refused_off branch and must clear
+	 * dpms_powered_off so the active display is not treated as DPMS-off.
+	 */
+	dcp->s2r_prewarmed = false;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_on(dcp));
+	KUNIT_EXPECT_EQ(test, ctx->power_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1641,6 +1816,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_crashed_no_wait),
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
+	KUNIT_CASE(dcp_s2r_wake_lit_refused_suspend_dpms_on),
+	KUNIT_CASE(dcp_s2r_prewarmed_refused_off_clears_dpms_powered_off),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),

@@ -12550,7 +12550,7 @@ static void dcp_platform_complete(struct device *dev)
 	if (!pm_dark_wake())
 		WRITE_ONCE(dcp->sleep_v27_torn, false);
 	/* The sleep failed, or wasn't one that stops the firmware: it still times out. */
-	if (READ_ONCE(dcp->s2r_wake_lit))
+	if (READ_ONCE(dcp->s2r_wake_lit) || READ_ONCE(dcp->s2r_prewarmed))
 		mod_delayed_work(system_freezable_wq, &dcp->s2r_prewarm_off_wq,
 				 msecs_to_jiffies(READ_ONCE(wake_prewarm_ms)));
 	if (!dcp->external)
@@ -16053,6 +16053,7 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 	}
 	if (dcp->s2r_refused_off) {
 		dcp->s2r_refused_off = false;
+		dcp->dpms_powered_off = false;
 		dcp_s2r_light_running(dcp);
 		return true;
 	}
@@ -17054,7 +17055,6 @@ static int dcp_platform_suspend(struct device *dev)
 	/* A firmware start from the last resume finishes first; this sleep stops it again. */
 	flush_work(&dcp->s2r_prewarm_work);
 	cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
-	dcp->s2r_prewarmed = false;
 
 	iomfb_v27_idle_cache_cancel(dcp);
 
@@ -17120,10 +17120,23 @@ static int dcp_platform_suspend(struct device *dev)
 		ret = dcp_s2r_suspend(dcp);
 
 		/* Lit by the last resume with its CRTC off: the next resume finds it off by DPMS. */
-		if (!ret && dcp->s2r_wake_lit) {
-			dcp->s2r_wake_lit = false;
-			dcp->dpms_powered_off = true;
-		} else if (ret) {
+		if (!ret) {
+			if (dcp->s2r_wake_lit) {
+				dcp->s2r_wake_lit = false;
+				dcp->dpms_powered_off = true;
+			}
+			dcp->s2r_prewarmed = false;
+		} else {
+			if (dcp->s2r_wake_lit &&
+			    (dcp->s2r_refused_off || READ_ONCE(dcp->crashed))) {
+				dcp->s2r_wake_lit = false;
+				if (dcp->s2r_refused_off) {
+					dcp->dpms_powered_off = true;
+					dcp->s2r_prewarmed = true;
+				}
+			}
+			if (READ_ONCE(dcp->crashed))
+				dcp->s2r_prewarmed = false;
 			dcp_fabric_pmp_idle(dcp);
 		}
 		return ret;
