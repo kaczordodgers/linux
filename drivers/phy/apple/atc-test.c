@@ -1666,6 +1666,26 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
 
+	/* A display on a cable without USB: held while its processor drives the link */
+	atcphy->mode = APPLE_ATCPHY_MODE_DP;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+	device_set_wakeup_path(atcphy->dev);
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_TRUE(test, atcphy->t8132_common_owned);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+	atcphy->pd_hold = NULL;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->pd_hold = atcphy->dev;
+	/* USB3 without DWC3 is no display's link */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->dev->power.wakeup_path = false;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+
 	pm_suspend_target_state = PM_SUSPEND_MEM;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);

@@ -1185,6 +1185,18 @@ static bool atcphy_cio_can_hold(const struct apple_atcphy *atcphy)
 }
 
 /*
+ * The same for a port in a DisplayPort mode whose link a display processor keeps
+ * driving through suspend-to-idle. That processor suspends before this PHY, as
+ * its consumer, and puts it on the wakeup path then, see dcp_sleep_hold_phys().
+ */
+static bool atcphy_dp_can_hold(const struct apple_atcphy *atcphy)
+{
+	return (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
+		atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP) &&
+	       atcphy->pd_hold && device_wakeup_path(atcphy->dev);
+}
+
+/*
  * The PIPE backend a mode needs. T8132 carries no USB3 over USB4 yet, so its
  * PIPE stays on the dummy backend in CIO, as in a mode without USB3. Routed to
  * the USB4 side, the controller's SuperSpeed port keeps detecting a link it
@@ -10260,14 +10272,17 @@ static int atcphy_suspend(struct device *dev)
 	 * the power domain this PHY shares, on across system sleep, so the link
 	 * stays as it is. So does one in CIO mode, whose domain the PHY holds
 	 * itself until the resume: the router's power states do not keep it.
-	 * Without either, or in a deeper sleep state, it is lost.
+	 * The PHY holds it as well for a display on a cable without USB, where
+	 * DWC3 never starts. Without any of these, or in a deeper sleep state,
+	 * it is lost.
 	 */
 	if (atcphy->t8132_common_owned &&
 	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
-	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy))))
+	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy) ||
+	       atcphy_dp_can_hold(atcphy))))
 		return -EBUSY;
 	atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-				atcphy_cio_can_hold(atcphy);
+				(atcphy_cio_can_hold(atcphy) || atcphy_dp_can_hold(atcphy));
 	/* Do not admit a new epoch after this check and before resume. */
 	atcphy->t8132_suspended = true;
 

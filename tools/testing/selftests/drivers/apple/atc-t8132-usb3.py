@@ -138,7 +138,8 @@ struct phy;
 struct phy_ops { int (*init)(struct phy *); int (*exit)(struct phy *); int (*power_off)(struct phy *); };
 struct phy { struct apple_atcphy *atc; unsigned power_count,init_count,mutex;
     const struct phy_ops *ops;void *pwr; };
-struct device { struct apple_atcphy *atc; };
+struct device { struct apple_atcphy *atc; bool wakeup_path; };
+static bool device_wakeup_path(struct device *d) { return d->wakeup_path; }
 static struct apple_atcphy *dev_get_drvdata(struct device *d) { return d->atc; }
 /*
  * genpd's system-sleep accounting of ATCn_USB: the PHY and its syscore hold device.
@@ -274,7 +275,7 @@ static void apple_tunable_apply(void *regs, struct apple_tunable *t)
              "atcphy_t8132_full_stop",
              "atcphy_configure_t8132", "atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
              "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132",
-             "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_resume",
+             "atcphy_cio_can_hold", "atcphy_dp_can_hold", "atcphy_suspend", "atcphy_resume",
              "atcphy_pd_hold_release", "atcphy_pd_hold_reclaim"]
     tests = r'''
 static struct atcphy_hw hw = { .gen=ATCPHY_GENERATION_T8132, .usb2_only=true,
@@ -440,6 +441,23 @@ int main(void)
       a.pd_hold = NULL;
       assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_suspended && !a.pd_hold_sleep);
       a.pd_hold = &hold_dev; a.mode = m; }
+    /*
+     * So does a display on a cable without USB, while its processor drives the link: that
+     * has put the PHY on the wakeup path. Nothing is written, and the domain stays on.
+     */
+    { enum atcphy_mode m = a.mode; struct device *old = a.dev;
+      a.mode = APPLE_ATCPHY_MODE_DP; a.dev = &dev; kept = writes; warns = 0;
+      assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_suspended && !a.pd_hold_sleep);
+      dev.wakeup_path = true;
+      assert(!atcphy_suspend(&dev) && a.t8132_suspended && a.pd_hold_sleep);
+      assert(!atcphy_resume(&dev) && !a.t8132_suspended && !a.pd_hold_sleep);
+      assert(!sleep_cycle(&dev) && !pd_offs && !a.pd_was_off && !warns && writes==kept);
+      assert(a.mode == APPLE_ATCPHY_MODE_DP && a.t8132_common_owned);
+      a.pd_hold = NULL;
+      assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_suspended);
+      a.pd_hold = &hold_dev; a.mode = m;
+      assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_suspended);
+      dev.wakeup_path = false; a.dev = old; }
     pm_suspend_target_state=0;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_suspended);
     assert(!atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_OFF));
@@ -840,7 +858,7 @@ int main(void)
             assert control != role_program, name
             run(Path(directory), name + "-negative-control", control, expect_failure=True, expect=expect)
         permissive = program.replace(
-            "(pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||\n\t     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy)))", "false", 1)
+            "(pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||\n\t     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy) ||\n\t       atcphy_dp_can_hold(atcphy))))", "false)", 1)
         assert permissive != program
         run(Path(directory), "suspend-deep-negative-control", permissive, expect_failure=True)
         host_only = program.replace(
@@ -851,16 +869,19 @@ int main(void)
             "!(atcphy->dwc3_running ||", "!(atcphy->t8132_ss ||", 1)
         assert no_reset != program
         run(Path(directory), "suspend-reset-negative-control", no_reset, expect_failure=True)
-        no_cio = program.replace(" || atcphy_cio_can_hold(atcphy))))", ")))", 1)
+        no_cio = program.replace(" || atcphy_cio_can_hold(atcphy) ||", " ||", 1)
         assert no_cio != program
         run(Path(directory), "suspend-cio-negative-control", no_cio, expect_failure=True)
+        no_wakeup = program.replace("atcphy->pd_hold && device_wakeup_path(atcphy->dev)", "atcphy->pd_hold", 1)
+        assert no_wakeup != program
+        run(Path(directory), "suspend-dp-without-display-negative-control", no_wakeup, expect_failure=True)
         mode_only = program.replace(
             "return atcphy_mode_is_cio(atcphy->mode) && atcphy->pd_hold;",
             "return atcphy_mode_is_cio(atcphy->mode);", 1)
         assert mode_only != program
         run(Path(directory), "suspend-cio-without-hold-negative-control", mode_only, expect_failure=True)
         no_hold = program.replace(
-            "atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&\n\t\t\t\tatcphy_cio_can_hold(atcphy);",
+            "atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&\n\t\t\t\t(atcphy_cio_can_hold(atcphy) || atcphy_dp_can_hold(atcphy));",
             "atcphy->pd_hold_sleep = false;", 1)
         assert no_hold != program
         run(Path(directory), "cio-domain-not-held-negative-control", no_hold, expect_failure=True)
