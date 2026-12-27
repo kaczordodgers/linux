@@ -9,6 +9,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define lockdep_assert_held(x) ((void)0)
@@ -32,10 +33,23 @@ struct apple_crtc {
 		unsigned int index;
 	} base;
 };
+struct device {
+	int unused;
+};
+struct platform_device {
+	struct device dev;
+};
+static struct platform_device *to_platform_device(struct device *dev)
+{
+	return (struct platform_device *)dev;
+}
 struct apple_dcp {
 	struct dcp_fabric_pipeline fabric;
+	struct device *dev;
 	struct apple_crtc *crtc;
 	bool tb_retiring, external, clamshell, clamshell_free;
+	bool typec_cable_connected;
+	void *typec_connector;
 	void *fixed_phy, *active_typec_route;
 };
 struct apple_dcp_typec_route {
@@ -59,9 +73,25 @@ struct apple_dcp_typec_port {
 		struct apple_dcp_typec_route *slots[DCP_FABRIC_DPIN_MAX];
 	};
 	struct apple_connector *connector, *secondary_connector;
-	bool dp_wanted, dp_hpd, typec_yielded;
+	bool dp_wanted, dp_hpd, hpd, typec_yielded;
 };
 static bool t6030, t8132_ext, t8132_m4, ext_failed;
+static unsigned int connect_oob_calls, reconnect_calls;
+static unsigned long last_reconnect_delay;
+static int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
+{
+	(void)pdev;
+	assert(port == 0);
+	connect_oob_calls++;
+	return 0;
+}
+static void __attribute__((unused))
+dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay)
+{
+	(void)dcp;
+	reconnect_calls++;
+	last_reconnect_delay = delay;
+}
 /* Production: the T6030 display crossbar block is in the device tree. */
 static bool dcp_fabric_t6030_xbar(void)
 {
@@ -242,6 +272,60 @@ int main(void)
 		dcp_fabric_snapshot_port(&port, true);
 		assert(port.core.wanted == !yielded);
 	}
-	puts("PASS: DCP snapshot, named/legacy controls, invalid DP IN, stale snapshot, T8132 dcpext sources, T6050 four DP INs, owner slots, yielded port");
+	/*
+	 * Replaying HPD on takeover/rebalance must queue reconnect on M4 26.6.2
+	 * external pipelines (dcp_is_t8132_ext, where typec_connector is NULL),
+	 * matching dcp_typec_route_apply().
+	 */
+	{
+		struct platform_device pdev = { 0 };
+		int dummy_connector = 0;
+
+		dcp.dev = &pdev.dev;
+		port.owner = &source0;
+
+		/* No HPD: nothing connected or queued. */
+		connect_oob_calls = reconnect_calls = 0;
+		dcp.typec_cable_connected = false;
+		dcp.typec_connector = NULL;
+		t8132_ext = true;
+		t8132_m4 = true;
+		port.dp_hpd = false;
+		dcp_typec_port_attach(&port);
+		assert(!port.hpd && !dcp.typec_cable_connected);
+		assert(connect_oob_calls == 0 && reconnect_calls == 0);
+
+		/* M4 26.6.2 dcpext (typec_connector == NULL): queues reconnect(0). */
+		connect_oob_calls = reconnect_calls = 0;
+		last_reconnect_delay = 99;
+		dcp.typec_cable_connected = false;
+		port.dp_hpd = true;
+		dcp_typec_port_attach(&port);
+		assert(port.hpd && dcp.typec_cable_connected);
+		assert(connect_oob_calls == 0 && reconnect_calls == 1 &&
+		       last_reconnect_delay == 0);
+
+		/* Firmware 27.2 / classic pipeline with typec_connector: OOB connect. */
+		connect_oob_calls = reconnect_calls = 0;
+		dcp.typec_cable_connected = false;
+		dcp.typec_connector = &dummy_connector;
+		t8132_m4 = false;
+		dcp_typec_port_attach(&port);
+		assert(port.hpd && dcp.typec_cable_connected);
+		assert(connect_oob_calls == 1 && reconnect_calls == 0);
+
+		/* Unregistered non-M4 pipeline without connector: neither called. */
+		connect_oob_calls = reconnect_calls = 0;
+		dcp.typec_cable_connected = false;
+		dcp.typec_connector = NULL;
+		t8132_ext = false;
+		t8132_m4 = false;
+		dcp_typec_port_attach(&port);
+		assert(port.hpd && dcp.typec_cable_connected);
+		assert(connect_oob_calls == 0 && reconnect_calls == 0);
+
+		port.owner = NULL;
+	}
+	puts("PASS: DCP snapshot, named/legacy controls, invalid DP IN, stale snapshot, T8132 dcpext sources, T6050 four DP INs, owner slots, yielded port, port attach");
 	return 0;
 }

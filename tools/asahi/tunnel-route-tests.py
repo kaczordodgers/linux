@@ -15,7 +15,8 @@ FUNCTIONS = {
                                             'apple_dp_tunnel_t8132_pclk'],
     'drivers/gpu/drm/apple/dcp-fabric-core.c': ['dcp_fabric_tunnel_clock_blocked'],
     'drivers/gpu/drm/apple/dcp-fabric.c': ['dcp_route_tunnel_clock_blocked'],
-    'drivers/gpu/drm/apple/dcp-fabric-route.c': ['dcp_fabric_snapshot_port'],
+    'drivers/gpu/drm/apple/dcp-fabric-route.c': ['dcp_fabric_snapshot_port',
+                                                 'dcp_typec_port_attach'],
     'drivers/gpu/drm/apple/dcp-fabric-tunnel.c': ['dcp_typec_tunnel_ctl'],
 }
 # Each must make the fixture fail.
@@ -27,6 +28,8 @@ MUTATIONS = {
     'snapshot-ignores-failure': ('!iomfb_m4_ext_failed(dcp)', '!iomfb_m4_ext_failed(dcp) || true'),
     'snapshot-two-slots': ('i < ARRAY_SIZE(port->slots); i++)\n\t\tport->core.owner[i]',
                            'i < 2; i++)\n\t\tport->core.owner[i]'),
+    'attach-t8132-ext': ('\telse if (dcp_is_t8132_ext(dcp))\n\t\tdcp_queue_typec_reconnect(dcp, 0);\n',
+                         ''),
 }
 
 

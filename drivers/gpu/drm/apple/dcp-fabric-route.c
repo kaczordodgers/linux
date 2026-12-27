@@ -310,6 +310,8 @@ void dcp_typec_port_attach(struct apple_dcp_typec_port *port)
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	if (dcp->typec_connector)
 		dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+	else if (dcp_is_t8132_ext(dcp))
+		dcp_queue_typec_reconnect(dcp, 0);
 }
 
 /*
