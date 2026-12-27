@@ -1199,16 +1199,20 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 {
 	struct brcmf_pub *drvr = cfg->pub;
 	struct cfg80211_scan_request *scan_request;
+	u32 int_escan_map;
 	u64 reqid;
 	u32 bucket;
 	s32 err = 0;
 
 	brcmf_dbg(SCAN, "Enter\n");
 
-	/* clear scan request, because the FW abort can cause a second call */
-	/* to this functon and might cause a double cfg80211_scan_done      */
-	scan_request = cfg->scan_request;
-	cfg->scan_request = NULL;
+	/*
+	 * Claim scan_request and int_escan_map atomically before any firmware
+	 * abort so concurrent completion or timeout work cannot double-finish
+	 * the same scan.
+	 */
+	scan_request = xchg(&cfg->scan_request, NULL);
+	int_escan_map = xchg(&cfg->int_escan_map, 0);
 	WRITE_ONCE(cfg->scan_busy_deferred, false);
 
 	timer_delete_sync(&cfg->escan_timeout);
@@ -1240,12 +1244,12 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 	 * e-scan can be initiated internally
 	 * which takes precedence.
 	 */
-	if (cfg->int_escan_map) {
+	if (int_escan_map) {
 		brcmf_dbg(SCAN, "scheduled scan completed (%x)\n",
-			  cfg->int_escan_map);
-		while (cfg->int_escan_map) {
-			bucket = __ffs(cfg->int_escan_map);
-			cfg->int_escan_map &= ~BIT(bucket);
+			  int_escan_map);
+		while (int_escan_map) {
+			bucket = __ffs(int_escan_map);
+			int_escan_map &= ~BIT(bucket);
 			reqid = brcmf_pno_find_reqid_by_bucket(cfg->pno,
 							       bucket);
 			if (!aborted) {
@@ -1730,6 +1734,9 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	}
 
 	brcmf_dbg(SCAN, "START ESCAN\n");
+
+	/* Drain any stale timeout worker queued by a prior scan before arming. */
+	cancel_work_sync(&cfg->escan_timeout_work);
 
 	cfg->scan_request = request;
 	set_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
@@ -4700,12 +4707,14 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 	struct escan_info *escan = &cfg->escan_info;
 
 	set_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
-	if (cfg->int_escan_map || cfg->scan_request) {
+	if (READ_ONCE(cfg->int_escan_map) || READ_ONCE(cfg->scan_request)) {
 		escan->escan_state = WL_ESCAN_STATE_IDLE;
 		/* A deferred busy refusal never started a firmware scan. */
 		brcmf_notify_escan_complete(cfg, escan->ifp, true,
 					    !READ_ONCE(cfg->scan_busy_deferred));
 	}
+	timer_delete_sync(&cfg->escan_timeout);
+	cancel_work_sync(&cfg->escan_timeout_work);
 	clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
 	clear_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
 }
@@ -4717,6 +4726,9 @@ static void brcmf_cfg80211_escan_timeout_worker(struct work_struct *work)
 	bool deferred;
 
 	cfg = container_of(work, struct brcmf_cfg80211_info, escan_timeout_work);
+	if (!test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status) ||
+	    (!READ_ONCE(cfg->scan_request) && !READ_ONCE(cfg->int_escan_map)))
+		return;
 	ifp = cfg->escan_info.ifp;
 	if (!ifp)
 		return;
@@ -4732,7 +4744,7 @@ static void brcmf_escan_timeout(struct timer_list *t)
 			timer_container_of(cfg, t, escan_timeout);
 	struct brcmf_pub *drvr = cfg->pub;
 
-	if (cfg->int_escan_map || cfg->scan_request) {
+	if (READ_ONCE(cfg->int_escan_map) || READ_ONCE(cfg->scan_request)) {
 		if (!READ_ONCE(cfg->scan_busy_deferred))
 			bphy_err(drvr, "timer expired\n");
 		schedule_work(&cfg->escan_timeout_work);
@@ -4970,6 +4982,8 @@ static int brcmf_start_internal_escan(struct brcmf_if *ifp, u32 fwmap,
 				  cfg->int_escan_map);
 		/* Abort any on-going scan */
 		brcmf_abort_scanning(cfg);
+	} else {
+		cancel_work_sync(&cfg->escan_timeout_work);
 	}
 
 	brcmf_dbg(SCAN, "start internal scan: map=%u\n", fwmap);
@@ -6246,9 +6260,8 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_PNO))
 		brcmf_cfg80211_sched_scan_stop(wiphy, ndev, 0);
 
-	/* end any scanning */
-	if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status))
-		brcmf_abort_scanning(cfg);
+	/* end any scanning and drain any queued timeout worker */
+	brcmf_abort_scanning(cfg);
 
 	/* An in-band MSI cannot wake the host once the link goes down, so
 	 * refuse WoWLAN for a deeper sleep than suspend-to-idle instead of

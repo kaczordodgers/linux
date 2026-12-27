@@ -915,6 +915,10 @@ ASAHI_TESTS = {
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
+    'brcmf-escan-timeout-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-abort-cancel-work', 'restore-suspend-busy-guard',
+                                   'drop-worker-guard', 'drop-scan-cancel-work',
+                                   'drop-internal-cancel-work', 'drop-xchg-claim'), out()),
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
     'bt-mgmt-le-coded-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-broken-le-coded',), out()),

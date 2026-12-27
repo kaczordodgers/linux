@@ -63,8 +63,9 @@ struct brcmf_pub { struct brcmf_cfg80211_info *config; };
 struct brcmf_if { struct brcmf_pub *drvr; int id; };
 struct brcmf_cfg80211_vif { struct wireless_dev wdev; unsigned long sme_state; struct brcmf_if *ifp; bool up; };
 struct timer_list { unsigned long expires; unsigned calls; };
+struct work_struct { int unused; };
 typedef int (*run_fn)(struct brcmf_cfg80211_info *,struct brcmf_if *,struct cfg80211_scan_request *);
-struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; bool scan_busy_deferred; };
+struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; struct work_struct escan_timeout_work; u32 int_escan_map; bool scan_busy_deferred; };
 /* The idle predicate decides whether a busy refusal is a wedge, not a timeout. */
 static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *c) {(void)c;return false;}
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) {return w->cfg;}
@@ -75,6 +76,7 @@ static void clear_bit(int b,unsigned long *p) {*p&=~(1UL<<b);}
 static unsigned long jiffies=100;
 static unsigned long msecs_to_jiffies(unsigned long ms) {return ms;}
 static void mod_timer(struct timer_list *timer,unsigned long expires) {timer->expires=expires;timer->calls++;}
+static void cancel_work_sync(struct work_struct *w) {(void)w;}
 static int brcmf_run_escan(struct brcmf_cfg80211_info *c,struct brcmf_if *i,struct cfg80211_scan_request *r) {(void)c;(void)i;(void)r;return 0;}
 static int p2p_run(struct brcmf_cfg80211_info *c,struct brcmf_if *i,struct cfg80211_scan_request *r) {(void)c;(void)i;(void)r;return 0;}
 static int prep_error,ie_error,firmware_error,firmware_calls,abort_calls,sent_id;
