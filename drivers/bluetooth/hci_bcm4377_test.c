@@ -2194,6 +2194,151 @@ static void bcm4377_runtime_pm_and_suspend_interaction_test(struct kunit *test)
 	(void)hdev;
 }
 
+struct bcm4377_kunit_pm_state {
+	suspend_state_t target;
+	struct device *wakeup_dev;
+};
+
+static void bcm4377_kunit_restore_pm(void *data)
+{
+	struct bcm4377_kunit_pm_state *state = data;
+
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = state->target;
+	if (state->wakeup_dev)
+		device_init_wakeup(state->wakeup_dev, false);
+}
+
+/*
+ * HCI_QUIRK_NO_SUSPEND_NOTIFIER runs hci_suspend_dev() from __bcm4377_suspend()
+ * once the sleep target is set. bcm4377_hci_wakeup() must return true only when
+ * s2idle remote wakeup is active, not in firmware deep sleep or hibernation.
+ */
+static void bcm4377_hci_wakeup_matches_sleep_target_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	struct bcm4377_kunit_pm_state *pm;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	device_initialize(&ctx->pdev->dev);
+
+	pm = kunit_kzalloc(test, sizeof(*pm), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pm);
+	pm->target = pm_suspend_target_state;
+	pm->wakeup_dev = &ctx->pdev->dev;
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(&ctx->pdev->dev, true), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_restore_pm, pm),
+			0);
+
+	/* s2idle with wakeup enabled allows HCI wake configuration. */
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_TRUE(test, bcm4377_hci_wakeup(hdev));
+
+	/* Disabling power/wakeup suppresses s2idle HCI wake too. */
+	device_set_wakeup_enable(&ctx->pdev->dev, false);
+	KUNIT_EXPECT_FALSE(test, bcm4377_hci_wakeup(hdev));
+	device_set_wakeup_enable(&ctx->pdev->dev, true);
+
+	/* Firmware deep sleep (S2R) must not arm HCI wake filters or scans. */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	pm_set_suspend_via_firmware();
+	KUNIT_EXPECT_FALSE(test, bcm4377_hci_wakeup(hdev));
+
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_FALSE(test, bcm4377_hci_wakeup(hdev));
+
+	/* Hibernation freeze/poweroff must not arm HCI wake filters or scans. */
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	KUNIT_EXPECT_FALSE(test, bcm4377_hci_wakeup(hdev));
+}
+
+/*
+ * In deep sleep and hibernation poweroff, probe left device_may_wakeup()
+ * enabled for s2idle while __bcm4377_suspend() quiesces without arming wake.
+ * suspend_noirq and poweroff_noirq must enter D3hot with PME disabled so
+ * pci_prepare_to_sleep() does not arm PME# in PMCSR.
+ */
+static void bcm4377_deep_sleep_suspend_noirq_disables_pme_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_kunit_cfg *cfg = bcm4377_test_attach_pci(test, bcm4377);
+	struct pci_dev *pdev = ctx->pdev;
+	struct bcm4377_kunit_pm_state *pm;
+	u16 pmcsr = 0;
+
+	device_initialize(&pdev->dev);
+	pdev->pm_cap = 0x48;
+	pdev->pme_support = 0x19;
+	pdev->current_state = PCI_D0;
+	pdev->cfg_size = sizeof(cfg->regs);
+	cfg->regs[0x48 / 4] = PCI_CAP_ID_PM | (0x19U << 27);
+	cfg->regs[(0x48 + PCI_PM_CTRL) / 4] = 0;
+
+	pm = kunit_kzalloc(test, sizeof(*pm), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pm);
+	pm->target = pm_suspend_target_state;
+	pm->wakeup_dev = &pdev->dev;
+	KUNIT_ASSERT_EQ(test, device_init_wakeup(&pdev->dev, true), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_restore_pm, pm),
+			0);
+
+	/* Deep sleep: driver quiesced without wake_armed, PCI core runs suspend_noirq. */
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	pm_set_suspend_via_firmware();
+	bcm4377->wake_armed = false;
+	pdev->state_saved = false;
+
+	if (bcm4377_ops.suspend_noirq)
+		KUNIT_ASSERT_EQ(test, bcm4377_ops.suspend_noirq(&pdev->dev), 0);
+	if (!pdev->state_saved) {
+		pci_save_state(pdev);
+		pci_prepare_to_sleep(pdev);
+	}
+
+	KUNIT_EXPECT_TRUE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D3hot);
+	KUNIT_ASSERT_EQ(test, pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr), 0);
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_STATE_MASK, (__force u16)PCI_D3hot);
+	KUNIT_EXPECT_EQ(test, pmcsr & PCI_PM_CTRL_PME_ENABLE, 0);
+
+	/* Hibernation poweroff uses the same noirq hook; freeze does not call prepare_to_sleep. */
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		KUNIT_EXPECT_NOT_NULL(test, bcm4377_ops.poweroff_noirq);
+		KUNIT_EXPECT_PTR_EQ(test, bcm4377_ops.poweroff_noirq,
+				    bcm4377_ops.suspend_noirq);
+	}
+	KUNIT_EXPECT_NULL(test, bcm4377_ops.freeze_noirq);
+
+	/* skip_bus_pm saves PCI state without changing power state. */
+	pdev->state_saved = false;
+	pdev->skip_bus_pm = true;
+	pdev->current_state = PCI_D0;
+	cfg->regs[(0x48 + PCI_PM_CTRL) / 4] = 0;
+	if (bcm4377_ops.suspend_noirq)
+		KUNIT_ASSERT_EQ(test, bcm4377_ops.suspend_noirq(&pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, pdev->state_saved);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+	pdev->skip_bus_pm = false;
+
+	/* s2idle with wake armed: state is already saved and controller stays in D0. */
+	pm_suspend_clear_flags();
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	bcm4377->wake_armed = true;
+	pdev->state_saved = true;
+	pdev->current_state = PCI_D0;
+	cfg->regs[(0x48 + PCI_PM_CTRL) / 4] = 0;
+	if (bcm4377_ops.suspend_noirq)
+		KUNIT_ASSERT_EQ(test, bcm4377_ops.suspend_noirq(&pdev->dev), 0);
+	KUNIT_EXPECT_EQ(test, pdev->current_state, PCI_D0);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -2233,6 +2378,8 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_legacy_chip_keeps_awake_poke_test),
 	KUNIT_CASE(bcm4377_irq_skips_bar2_when_running_test),
 	KUNIT_CASE(bcm4377_runtime_pm_and_suspend_interaction_test),
+	KUNIT_CASE(bcm4377_hci_wakeup_matches_sleep_target_test),
+	KUNIT_CASE(bcm4377_deep_sleep_suspend_noirq_disables_pme_test),
 	{}
 };
 

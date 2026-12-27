@@ -3497,16 +3497,17 @@ static bool bcm4377_may_wakeup(struct device *dev)
 }
 
 /*
- * The HCI core asks from its PM_SUSPEND_PREPARE notifier, before
- * pm_suspend_target_state is set, so this can't tell s2idle from deep sleep.
- * Programming the event filter before a deep sleep is harmless: only
- * __bcm4377_suspend() arms the wake IRQ, and it checks the target state.
+ * HCI_QUIRK_NO_SUSPEND_NOTIFIER runs hci_suspend_dev() from __bcm4377_suspend(),
+ * after pm_suspend_target_state and pm_suspend_via_firmware() are set. Only
+ * arm Bluetooth wake filters and passive scans when the controller will stay
+ * in D0 for s2idle wakeup; in firmware sleep (S2R) and hibernation, keep wake
+ * filters and passive scans off so a powered radio does not stay armed.
  */
 static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	return device_may_wakeup(&bcm4377->pdev->dev);
+	return bcm4377_may_wakeup(&bcm4377->pdev->dev);
 }
 
 static struct workqueue_struct *bcm4377_reset_wq;
@@ -4164,6 +4165,37 @@ undo_wake:
 	return ret;
 }
 
+static int bcm4377_suspend_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+	int ret;
+
+	if (!bcm4377 || pdev->state_saved || bcm4377->wake_armed ||
+	    apple_radio_sleep_owned(dev) || !device_may_wakeup(dev))
+		return 0;
+
+	/*
+	 * Probe enables wakeup by default for s2idle in-band MSI wake, while
+	 * firmware sleep (S2R) and hibernation poweroff do not use PCI PME#
+	 * wake on this controller. Leaving state unsaved lets the PCI core run
+	 * pci_prepare_to_sleep() with wakeup=true, arming PME# in PMCSR on
+	 * D3hot entry. Save state and enter D3hot with PME disabled instead.
+	 */
+	ret = pci_save_state(pdev);
+	if (ret) {
+		pdev->state_saved = false;
+		dev_err(dev, "Failed to save Bluetooth PCI state: %d\n", ret);
+		return ret;
+	}
+	if (!pdev->skip_bus_pm) {
+		pci_enable_wake(pdev, PCI_D3hot, false);
+		pci_pme_active(pdev, false);
+		pci_set_power_state(pdev, PCI_D3hot);
+	}
+	return 0;
+}
+
 static int bcm4377_suspend(struct device *dev)
 {
 	return __bcm4377_suspend(dev, true);
@@ -4657,10 +4689,12 @@ static int bcm4377_runtime_resume(struct device *dev)
 
 static const struct dev_pm_ops bcm4377_ops = {
 	.suspend = pm_sleep_ptr(bcm4377_suspend),
+	.suspend_noirq = pm_sleep_ptr(bcm4377_suspend_noirq),
 	.resume = pm_sleep_ptr(bcm4377_resume),
 	.freeze = pm_sleep_ptr(bcm4377_freeze),
 	.thaw = pm_sleep_ptr(bcm4377_resume),
 	.poweroff = pm_sleep_ptr(bcm4377_freeze),
+	.poweroff_noirq = pm_sleep_ptr(bcm4377_suspend_noirq),
 	.restore = pm_sleep_ptr(bcm4377_restore),
 	.complete = pm_sleep_ptr(bcm4377_complete),
 	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
