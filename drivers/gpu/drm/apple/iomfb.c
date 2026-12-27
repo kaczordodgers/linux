@@ -1015,6 +1015,11 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	transaction = dcp->iomfb.active;
 	dcp->iomfb.active = NULL;
 	if (transaction) {
+		if (transaction->backlight_reserved) {
+			dcp_backlight_complete(dcp, transaction->backlight.sequence,
+					       false);
+			transaction->backlight_reserved = false;
+		}
 		if (transaction->brightness_only)
 			dcp->iomfb.backlight_queued = false;
 		transaction->release(transaction);

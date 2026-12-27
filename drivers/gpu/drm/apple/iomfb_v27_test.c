@@ -3249,6 +3249,103 @@ static void v27_apply_backlight_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->edr_present_sdr, 250 * DCP_BL_NIT);
 }
 
+struct v27_reset_bl_tx {
+	struct iomfb_transaction tx;
+	bool released;
+};
+
+static void v27_reset_bl_tx_release(struct iomfb_transaction *transaction)
+{
+	struct v27_reset_bl_tx *rtx = container_of(transaction, struct v27_reset_bl_tx, tx);
+
+	rtx->released = true;
+}
+
+/*
+ * A firmware crash or IOMFB queue timeout while a present holds a backlight
+ * reservation leaves that transaction active until S2R recovery resets the
+ * transport (dcp_s2r_forget_crash() -> iomfb_reset_transport()). Releasing the
+ * active transaction must also cancel its backlight reservation so the
+ * restarted firmware can present frames and replay the interrupted level
+ * instead of rejecting every subsequent present with -EBUSY.
+ */
+static void v27_reset_transport_releases_backlight_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	struct v27_reset_bl_tx first = { .tx.release = v27_reset_bl_tx_release };
+	struct v27_reset_bl_tx next = { .tx.release = v27_reset_bl_tx_release };
+	struct device *dev;
+	u64 nits;
+	u8 update;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->panel.width_mm = 290;
+	dcp->main_display = true;
+	dcp->brightness.maximum = 500;
+	iomfb_queue_init(dcp);
+	spin_lock_init(&dcp->backlight.lock);
+	INIT_WORK(&dcp->vblank_wq, v27_idle_test_noop);
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&dcp->backlight.state, 500, true, 200, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&dcp->backlight.state, 250, false, false), 0);
+
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+
+	/* Reserve backlight on an active present, then time out the queue. */
+	dcp->iomfb.active = &first.tx;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_ASSERT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)1);
+	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
+	KUNIT_EXPECT_TRUE(test, first.tx.backlight_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.in_flight);
+
+	dcp->iomfb.deadline = jiffies - 1;
+	iomfb_queue_timeout(&dcp->iomfb.timeout.work);
+	flush_work(&dcp->vblank_wq);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->iomfb.active, &first.tx);
+	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.in_flight);
+
+	/* S2R warm restart resets transport and drops the abandoned reservation. */
+	dcp_s2r_forget_crash(dcp);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, first.released);
+	KUNIT_EXPECT_NULL(test, dcp->iomfb.active);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.state.in_flight);
+	KUNIT_EXPECT_TRUE(test, dcp->backlight.state.dirty);
+
+	/* The first present after restart succeeds and replays the 250-nit level. */
+	dcp->iomfb.active = &next.tx;
+	update = 0;
+	nits = 0;
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_v27(dcp, req, &update, &nits));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, update, (u8)1);
+	KUNIT_EXPECT_EQ(test, nits, dcp_binary64_ratio(250, 1));
+	KUNIT_EXPECT_TRUE(test, next.tx.backlight_reserved);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, next.tx.backlight.sequence, true));
+	KUNIT_EXPECT_EQ(test, dcp->backlight.state.actual_q16, 250 * DCP_BL_NIT);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.state.in_flight);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.state.dirty);
+
+	dcp->iomfb.active = NULL;
+	iomfb_queue_stop(dcp);
+	cancel_work_sync(&dcp->vblank_wq);
+}
+
 static void v27_multi_surface_fb_destroy(struct drm_framebuffer *fb)
 {
 }
@@ -4099,6 +4196,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_present_matrix_restores_cached_ctm_test),
 	KUNIT_CASE(v27_ctm_only_commit_test),
 	KUNIT_CASE(v27_apply_backlight_test),
+	KUNIT_CASE(v27_reset_transport_releases_backlight_test),
 	KUNIT_CASE(v27_multi_surface_idle_blm_disarm_test),
 	KUNIT_CASE(v27_idle_cache_disable_prc_gating_test),
 	KUNIT_CASE(v27_prc_cal_parse_test),
