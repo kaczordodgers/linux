@@ -1791,6 +1791,48 @@ static void dcp_s2r_prewarmed_refused_off_clears_dpms_powered_off(struct kunit *
 	KUNIT_EXPECT_FALSE(test, dcp->iomfb.presentation_paused);
 }
 
+static u32 dcp_s2r_test_power_regs[SZ_64K / sizeof(u32)];
+
+/* Every display domain reads off. */
+static int dcp_s2r_test_map_power_off(struct apple_dcp *dcp, void __iomem **ps,
+				      void __iomem **pwrgate, void __iomem **pmc)
+{
+	*ps = (void __iomem *)dcp_s2r_test_power_regs;
+	return 0;
+}
+
+/*
+ * A stop that fails after the firmware went idle starts it again with the panel
+ * lit. DPMS on must then not send a second set_power_state(1), whose D572 may
+ * never come.
+ */
+static void dcp_s2r_prewarmed_failed_stop_lights_once(struct kunit *test)
+{
+	static const struct dcp_s2r_test_ops ops = {
+		.map_power = dcp_s2r_test_map_power_off,
+	};
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_prewarm_suspend_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->s2r_test_ops = &ops;
+	/* As dcp_s2r_stop_firmware() leaves it when the DART streams do not stop. */
+	dcp->s2r_prewarmed = true;
+	dcp->s2r_refused_off = false;
+	dcp->dpms_powered_off = true;
+	dcp->s2r_stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+
+	dcp_s2r_restart_failed_stop(dcp);
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(dcp->crashed));
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(dcp->s2r_fw_down));
+	KUNIT_ASSERT_EQ(test, ctx->power_on_calls, 1U);
+
+	dcp_dpms_power_on(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->power_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_prewarmed);
+	KUNIT_EXPECT_FALSE(test, dcp->dpms_powered_off);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1818,6 +1860,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_wake_lit_refused_suspend_dpms_on),
 	KUNIT_CASE(dcp_s2r_prewarmed_refused_off_clears_dpms_powered_off),
+	KUNIT_CASE(dcp_s2r_prewarmed_failed_stop_lights_once),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),

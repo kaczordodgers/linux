@@ -15785,6 +15785,9 @@ static void dcp_s2r_restart_failed_stop(struct apple_dcp *dcp)
 	dev_warn(dcp->dev, "stop failed with the CPU stopped: starting the firmware again\n");
 	dcp_s2r_restart(dcp, false);
 	dcp->s2r_stopped = false;
+	/* The restart lit the panel: DPMS on must not light it a second time. */
+	dcp->s2r_prewarmed = false;
+	dcp->s2r_refused_off = false;
 }
 
 static bool dcp_t6041_internal_capable(struct apple_dcp *dcp);
