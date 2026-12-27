@@ -890,6 +890,9 @@ ASAHI_TESTS = {
     'brcmf-join-watchdog-roam-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-giving-up', 'no-connected-check', 'giving-up-any-vif',
                                    'leak-giving-up', 'stop-before-unregister'), out()),
+    'brcmf-reassoc-fail-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-nonetwork-teardown', 'skip-bss-missing-ret',
+                                   'skip-bss-missing-teardown', 'skip-connect-restore'), out()),
     'brcmf-disconnect-flowring-tests.py': [(out(), PASS)] + mutations(
         '--mutation', (
             'drop-disconnect-carrier', 'drop-link-down-carrier',

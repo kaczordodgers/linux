@@ -2975,6 +2975,16 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	const struct brcmf_vs_tlv *wpa_ie;
 	const void *ie;
 	u32 ie_len;
+	bool was_connected;
+	u8 prev_bssid[ETH_ALEN];
+	u8 prev_ssid[IEEE80211_MAX_SSID_LEN];
+	u32 prev_ssid_len = 0;
+	enum brcmf_profile_fwsup prev_fwsup = BRCMF_PROFILE_FWSUP_NONE;
+	bool prev_is_ft = false;
+	bool prev_is_okc = false;
+	u8 prev_link_bssid[ETH_ALEN];
+	bool prev_link_keyed = false;
+	bool prev_roam_unkeyed = false;
 	s32 err = 0;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -3010,6 +3020,22 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 
 	if (params->bssid_hint)
 		params->bssid = params->bssid_hint;
+
+	was_connected = test_bit(BRCMF_VIF_STATUS_CONNECTED,
+				 &ifp->vif->sme_state);
+	if (was_connected) {
+		memcpy(prev_bssid, profile->bssid, ETH_ALEN);
+		prev_ssid_len = min_t(u32, profile->ssid_len,
+				      IEEE80211_MAX_SSID_LEN);
+		if (prev_ssid_len)
+			memcpy(prev_ssid, profile->ssid, prev_ssid_len);
+		prev_fwsup = profile->use_fwsup;
+		prev_is_ft = profile->is_ft;
+		prev_is_okc = profile->is_okc;
+		memcpy(prev_link_bssid, profile->link_bssid, ETH_ALEN);
+		prev_link_keyed = profile->link_keyed;
+		prev_roam_unkeyed = profile->roam_unkeyed;
+	}
 
 	brcmf_connect_set_target(profile, params->bssid,
 				 params->ssid, params->ssid_len);
@@ -3178,6 +3204,20 @@ done:
 	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 		brcmf_wedge_join_not_taken(cfg, ifp->vif);
+		if (was_connected &&
+		    test_bit(BRCMF_VIF_STATUS_CONNECTED,
+			     &ifp->vif->sme_state)) {
+			memcpy(profile->bssid, prev_bssid, ETH_ALEN);
+			profile->ssid_len = prev_ssid_len;
+			if (prev_ssid_len)
+				memcpy(profile->ssid, prev_ssid, prev_ssid_len);
+			profile->use_fwsup = prev_fwsup;
+			profile->is_ft = prev_is_ft;
+			profile->is_okc = prev_is_okc;
+			memcpy(profile->link_bssid, prev_link_bssid, ETH_ALEN);
+			profile->link_keyed = prev_link_keyed;
+			profile->roam_unkeyed = prev_roam_unkeyed;
+		}
 	} else if (brcmf_wedge_timed_vif(cfg, ifp->vif)) {
 		wiphy_delayed_work_queue(wiphy, &cfg->join_watchdog,
 					 msecs_to_jiffies(BRCMF_WEDGE_JOIN_ANSWER_MS));
@@ -8874,6 +8914,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	struct cfg80211_connect_resp_params conn_params;
 	enum brcmf_wedge_kind wedge = BRCMF_WEDGE_NONE;
 	bool reported;
+	bool bss_missing = false;
 	bool authorized;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -8904,6 +8945,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 					  profile->bssid);
 				brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC, NULL, 0);
 				completed = false;
+				bss_missing = true;
 			}
 		}
 		if (completed) {
@@ -8941,7 +8983,9 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	}
 	brcmf_wedge_recover(cfg, wedge);
 	brcmf_dbg(TRACE, "Exit\n");
-	return reported ? 0 : -EALREADY;
+	if (!reported)
+		return -EALREADY;
+	return bss_missing ? -ENOENT : 0;
 }
 
 /*
@@ -9197,13 +9241,35 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 			 * there is no join to report or to have given up.
 			 */
 			brcmf_net_setcarrier(ifp, true);
-		} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {
-			/*
-			 * The watchdog already gave this join up and reported
-			 * it failed: the link is not up for userspace, so the
-			 * carrier must not claim it is.
-			 */
-			brcmf_net_setcarrier(ifp, true);
+		} else {
+			s32 conn_ret = brcmf_bss_connect_done(cfg, ndev, e,
+							      true);
+
+			if (!conn_ret) {
+				/*
+				 * The watchdog already gave this join up and
+				 * reported it failed: the link is not up for
+				 * userspace, so the carrier must not claim it
+				 * is.
+				 */
+				brcmf_net_setcarrier(ifp, true);
+			} else if (conn_ret == -ENOENT &&
+				   test_bit(BRCMF_VIF_STATUS_CONNECTED,
+					    &ifp->vif->sme_state)) {
+				/*
+				 * A reassociation whose BSS is missing from
+				 * cfg80211's cache was reported failed,
+				 * releasing current_bss and clearing ssid_len.
+				 * Drop the old link so cfg80211 does not stay
+				 * connected with no BSS.
+				 */
+				brcmf_link_down(ifp->vif,
+						WLAN_REASON_UNSPECIFIED, true);
+				brcmf_init_prof(ndev_to_prof(ndev));
+				if (ndev != cfg_to_ndev(cfg))
+					complete(&cfg->vif_disabled);
+				brcmf_net_setcarrier(ifp, false);
+			}
 		}
 	} else if (brcmf_is_linkdown(ifp->vif, e)) {
 		brcmf_dbg(CONN, "Linkdown\n");
@@ -9231,11 +9297,26 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 			brcmf_net_setcarrier(ifp, false);
 		}
 	} else if (brcmf_is_nonetwork(cfg, e)) {
-		if (brcmf_is_ibssmode(ifp->vif))
+		if (brcmf_is_ibssmode(ifp->vif)) {
 			clear_bit(BRCMF_VIF_STATUS_CONNECTING,
 				  &ifp->vif->sme_state);
-		else
-			brcmf_bss_connect_done(cfg, ndev, e, false);
+		} else if (!brcmf_bss_connect_done(cfg, ndev, e, false) &&
+			   test_bit(BRCMF_VIF_STATUS_CONNECTED,
+				    &ifp->vif->sme_state)) {
+			/*
+			 * A reassociation failed after cfg80211_connect_done()
+			 * released current_bss and cleared ssid_len, and
+			 * profile->bssid already names the failed target.
+			 * Tear down the old link so cfg80211 and the driver
+			 * agree the interface is disconnected.
+			 */
+			brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED,
+					true);
+			brcmf_init_prof(ndev_to_prof(ndev));
+			if (ndev != cfg_to_ndev(cfg))
+				complete(&cfg->vif_disabled);
+			brcmf_net_setcarrier(ifp, false);
+		}
 	}
 
 	return err;

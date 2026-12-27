@@ -42,6 +42,7 @@ typedef int32_t s32;
 #define BIT(n) (1UL << (n))
 #define ETH_ALEN 6
 #define GFP_KERNEL 0
+#define WLAN_REASON_UNSPECIFIED 1
 #define brcmf_dbg(...) ((void)0)
 #define smp_mb__after_atomic() __sync_synchronize()
 

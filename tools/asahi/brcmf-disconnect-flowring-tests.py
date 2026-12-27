@@ -68,6 +68,7 @@ typedef unsigned long ulong;
 #define BRCMF_C_DISASSOC 52
 #define BRCMF_BTCOEX_ENABLED 1
 #define BRCMF_PROFILE_FWSUP_NONE 0
+#define WLAN_REASON_UNSPECIFIED 1
 
 enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
 enum nl80211_iftype {
@@ -634,8 +635,8 @@ def main():
         body = body.replace('\t\t\tbrcmf_net_setcarrier(vif->ifp, false);\n', '', 1)
     elif args.mutation == 'carrier-on-given-up':
         # The pre-fix link-up: report the join and raise the carrier anyway.
-        body = body.replace('} else if (!brcmf_bss_connect_done(cfg, ndev, e, true)) {',
-                            '} else if (true) { brcmf_bss_connect_done(cfg, ndev, e, true);', 1)
+        body = body.replace('\t\t\tif (!conn_ret) {',
+                            '\t\t\tif (true) {', 1)
     elif args.mutation == 'carrier-on-given-up-roam':
         body = body.replace('} else if (!brcmf_bss_connect_done(cfg, ifp->ndev, e, true)) {',
                             '} else if (true) { brcmf_bss_connect_done(cfg, ifp->ndev, e, true);', 1)
