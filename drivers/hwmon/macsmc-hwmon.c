@@ -1003,8 +1003,8 @@ static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
 }
 
 /*
- * Whether a fan may be in manual mode now: 0 if so, -EAGAIN when the hottest
- * guard temperature is at the limit, and the error of
+ * Whether a fan may be in manual mode now: 0 if so, 1 when the hottest guard
+ * temperature is at the limit, and the negative error of
  * macsmc_hwmon_guard_hottest() otherwise. Everything but 0 fails closed.
  * Without apple,fan-guard-keys the machine has no guard and this returns 0.
  * Called with the fan lock held.
@@ -1019,7 +1019,7 @@ static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
 	ret = macsmc_hwmon_guard_hottest(hwmon, &hottest);
 	if (ret)
 		return ret;
-	return hottest >= macsmc_hwmon_guard_limit(hwmon) ? -EAGAIN : 0;
+	return hottest >= macsmc_hwmon_guard_limit(hwmon) ? 1 : 0;
 }
 
 /* The guard sets the fans the OS may set, and any fan already out of the SMC's loop. */
@@ -1062,14 +1062,14 @@ static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
  * an earlier target, and tried again on the next tick. Called with the fan lock
  * held.
  */
-static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
+static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, bool hot)
 {
 	u32 i;
 
 	if (!hwmon->fan.guard_hot)
 		dev_warn(hwmon->dev, "fan guard: %s, every fan at its maximum until below %ld mC\n",
-			 why == -EAGAIN ? "guard temperature reached" :
-					  "guard temperature unreadable",
+			 hot ? "guard temperature reached" :
+			       "guard temperature unreadable",
 			 macsmc_hwmon_guard_release(hwmon));
 	hwmon->fan.guard_hot = true;
 
@@ -1299,15 +1299,15 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 			macsmc_hwmon_fans_guard_release(hwmon, hottest);
 		else
 			/* Still hot or unreadable: keep every fan at its maximum. */
-			macsmc_hwmon_fans_guard_hold(hwmon, unsafe ? unsafe : -EAGAIN);
+			macsmc_hwmon_fans_guard_hold(hwmon, !unsafe);
 		return;
 	}
 
 	if (hwmon->fan.manual || hwmon->fan.cooling_state) {
 		unsafe = macsmc_hwmon_fan_guard(hwmon);
 		if (unsafe) {
-			if (unsafe == -EAGAIN || hwmon->fan.manual)
-				macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
+			if (unsafe > 0 || hwmon->fan.manual)
+				macsmc_hwmon_fans_guard_hold(hwmon, unsafe > 0);
 			else
 				macsmc_hwmon_fans_retry(hwmon);
 			return;
@@ -1353,7 +1353,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 
 	/* While the guard holds the fans at their maximum, only it hands them back. */
 	if (hwmon->fan.guard_hot)
-		return -EAGAIN;
+		return -EBUSY;
 	if (!val && !macsmc_hwmon_fan_wanted(hwmon, fan))
 		return macsmc_hwmon_fan_auto(hwmon, fan);
 	if (hwmon->fan.stopped)
@@ -1365,9 +1365,9 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	 * already out of the SMC's loop then, the guard holds the fans too.
 	 */
 	ret = macsmc_hwmon_fan_guard(hwmon);
-	if (ret == -EAGAIN || (ret && ret != -ENODEV && hwmon->fan.manual)) {
-		macsmc_hwmon_fans_guard_hold(hwmon, ret);
-		return ret;
+	if (ret > 0 || (ret && ret != -ENODEV && hwmon->fan.manual)) {
+		macsmc_hwmon_fans_guard_hold(hwmon, ret > 0);
+		return ret > 0 ? -EBUSY : ret;
 	}
 	if (ret)
 		return ret;

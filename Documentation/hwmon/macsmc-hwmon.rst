@@ -56,7 +56,7 @@ temperature channels every 2 s while userspace holds a fan. When the hottest
 of them reaches ``apple,fan-guard-millicelsius``, or cannot be read, every fan
 the driver may set runs at its maximum. Until the hottest is
 ``apple,fan-guard-hysteresis-millicelsius`` below the limit, writes to
-``fanX_target`` (including 0) fail with -EAGAIN. Then the fans go back to the
+``fanX_target`` (including 0) fail with -EBUSY. Then the fans go back to the
 SMC. The driver has no built-in limit or margin: guard keys without both
 properties, or with none of the keys present, refuse manual control. The
 guard channels show the limit as ``tempX_crit`` and the release temperature
