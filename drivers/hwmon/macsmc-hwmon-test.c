@@ -869,6 +869,7 @@ struct macsmc_fan_test {
 	struct macsmc_hwmon_sensor temps[2];
 	u32 temp[2];
 	bool temp_fails;
+	int temp_err;
 };
 
 static int fan_test_index(smc_key key)
@@ -898,7 +899,7 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 		return -EIO;
 	if (key == SMC_KEY(TCMb) || key == SMC_KEY(TVD0)) {
 		if (t->temp_fails)
-			return -EIO;
+			return t->temp_err ?: -EIO;
 		value = t->temp[key == SMC_KEY(TVD0)];
 		memcpy(buf, &value, size);
 		return size;
@@ -2254,7 +2255,7 @@ static void macsmc_fan_test_posted_auto_reheat(struct kunit *test)
 
 	fan_test_guard(t);
 	t->temp[0] = FAN_TEST_T95;
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 	t->temp[0] = FAN_TEST_T79;
 	fan_test_post_auto(test, t);
@@ -2278,18 +2279,18 @@ static void macsmc_fan_test_posted_auto_reheat(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
 }
 
-/* Hot at the request: the target is refused with -EAGAIN and every fan runs at its maximum. */
+/* Hot at the request: the target is refused with -EBUSY and every fan runs at its maximum. */
 static void macsmc_fan_test_guard_hot_refuses(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 
 	fan_test_guard(t);
 	t->temp[1] = FAN_TEST_T95;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 	/* Neither a new target nor a hand-back from userspace while held. */
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), -EBUSY);
 	fan_test_held(test, t);
 	t->temp[1] = FAN_TEST_T60;
 	fan_test_watch(t);
@@ -2307,7 +2308,7 @@ static void macsmc_fan_test_guard_boundary(struct kunit *test)
 	t->temp[0] = FAN_TEST_T89;
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
 	t->temp[0] = FAN_TEST_T90;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 }
 
@@ -2369,6 +2370,14 @@ static void macsmc_fan_test_guard_read_fails(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
 	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
 	fan_test_released(test, t);
+	/* An -EBUSY read error from the SMC does not trip a hot hold either. */
+	t->temp_err = -EBUSY;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	fan_test_released(test, t);
+	t->temp_err = 0;
+	t->temp_fails = false;
 }
 
 /* The guard takes a fan a kernel policy holds; kernel requests leave held fans alone. */
@@ -2384,7 +2393,7 @@ static void macsmc_fan_test_guard_takes_kernel(struct kunit *test)
 	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, 500, 0), 0);
 	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
 	t->temp[0] = FAN_TEST_T95;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), -ENODEV);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
@@ -2428,7 +2437,7 @@ static void macsmc_fan_test_guard_restore(struct kunit *test)
 
 	fan_test_guard(t);
 	t->temp[0] = FAN_TEST_T95;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 	macsmc_hwmon_fans_restore_action(&t->hwmon);
 	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
@@ -3467,7 +3476,7 @@ static void macsmc_fan_test_firmware_reclaim_guard(struct kunit *test)
 
 	fan_test_guard(t);
 	t->temp[0] = FAN_TEST_T95;
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 	fan_test_held(test, t);
 
 	/* A fan that is still ours is left alone. */
