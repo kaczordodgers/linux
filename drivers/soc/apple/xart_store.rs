@@ -159,6 +159,12 @@ pub(crate) struct Store<I: XartIo = shim::StoreFile> {
     malformed_records: usize,
     duplicate_records: usize,
     repaired_records: usize,
+    /// Revision of the newest malformed record that a cut write can explain.
+    torn_revision: Option<u64>,
+    /// Revision of the newest record that has an older copy.
+    duplicate_revision: Option<u64>,
+    /// Damage that an interrupted `write()` cannot leave.
+    unexplained_damage: bool,
     /// Set with `xart_guard`: refuses writes to records Linux did not create.
     guard: Option<crate::xart_guard::Guard>,
     /// Live keys whose reads were delivered to the enclave while this store is
@@ -281,6 +287,9 @@ impl<I: XartIo> Store<I> {
             malformed_records: 0,
             duplicate_records: 0,
             repaired_records: 0,
+            torn_revision: None,
+            duplicate_revision: None,
+            unexplained_damage: false,
             guard: None,
             delivered_reads: crate::xart_guard::DeliveredReads::new(),
         };
@@ -292,7 +301,7 @@ impl<I: XartIo> Store<I> {
         if store.find(&Key::root(1)).is_none() || store.find(&Key::root(2)).is_none() {
             return Err(ENODATA);
         }
-        if arm_writes && (store.malformed_records != 0 || store.duplicate_records != 0) {
+        if arm_writes && !store.repairable() {
             return Err(EIO);
         }
         store.writes_enabled = arm_writes;
@@ -324,12 +333,18 @@ impl<I: XartIo> Store<I> {
             let len = le32(&raw, LENGTH) as usize;
             let crc = le32(&raw, CRC);
             let revision = le64(&raw, REVISION);
-            let valid = valid_key(&key)
-                && (1..=MAX_VALUE).contains(&len)
-                && crc32_ieee(&raw[PAYLOAD..PAYLOAD + len.min(MAX_VALUE)]) == crc;
+            let sound_header = valid_key(&key) && (1..=MAX_VALUE).contains(&len);
+            let valid =
+                sound_header && crc32_ieee(&raw[PAYLOAD..PAYLOAD + len.min(MAX_VALUE)]) == crc;
 
             if !valid {
                 self.malformed_records += 1;
+                // A record within one block lands whole or not at all.
+                if sound_header && HEADER_SIZE + len > BLOCK_SIZE {
+                    self.torn_revision = self.torn_revision.max(Some(revision));
+                } else {
+                    self.unexplained_damage = true;
+                }
                 continue;
             }
 
@@ -344,6 +359,10 @@ impl<I: XartIo> Store<I> {
 
             if let Some(old) = self.find(&key) {
                 self.duplicate_records += 1;
+                self.unexplained_damage |= revision == self.slots[old].revision;
+                self.duplicate_revision = self
+                    .duplicate_revision
+                    .max(Some(revision.max(self.slots[old].revision)));
                 // Equal revisions keep the later physical slot: the forward
                 // scan resolves a tie to the last writer.
                 if revision >= self.slots[old].revision {
@@ -363,8 +382,23 @@ impl<I: XartIo> Store<I> {
         self.slots.iter().filter(|slot| slot.is_live()).count()
     }
 
-    /// Removes malformed records and duplicate losers only after the mapping
-    /// has passed its complete read-only scan and both root records exist.
+    /// Whether the disk is clean, or holds only what one `write()` cut off by
+    /// a power loss or a crash leaves: its new record, newer than every valid
+    /// one but not complete, or that new record and the older copy it had not
+    /// cleared yet. Any other damage has an unknown cause, so nothing is
+    /// cleared.
+    fn repairable(&self) -> bool {
+        !self.unexplained_damage
+            && self.malformed_records + self.duplicate_records <= 1
+            && self.torn_revision.is_none_or(|torn| torn > self.revision)
+            && self
+                .duplicate_revision
+                .is_none_or(|new| new == self.revision)
+    }
+
+    /// Finishes an interrupted `write()`: clears its incomplete record or the
+    /// older copy. Runs only after the mapping has passed its complete
+    /// read-only scan, both root records exist and [`Self::repairable`] holds.
     fn repair_disk(&mut self) -> Result<()> {
         let mut header = KVec::with_capacity(DELETE_SIZE, GFP_KERNEL)?;
         header.resize(DELETE_SIZE, 0, GFP_KERNEL)?;
@@ -376,8 +410,17 @@ impl<I: XartIo> Store<I> {
             self.file
                 .read_block_exact(self.base + Self::slot_offset(idx), &mut header)?;
             if header[KEY_KIND] != 0 {
+                // `write()` leaves byte 0 zero: another value is another format.
+                if header[0] != 0 {
+                    return Err(EIO);
+                }
                 self.delete_slot(idx)?;
                 self.repaired_records += 1;
+                pr_notice_ratelimited!(
+                    "xART: cleared what an interrupted write left: kind {}, revision {}\n",
+                    header[KEY_KIND],
+                    le64(&header, REVISION)
+                );
             }
         }
         Ok(())
@@ -728,6 +771,10 @@ mod tests {
         fail_write_at: Option<usize>,
         fail_sync_at: Option<usize>,
         persist_on_sync_fail: bool,
+        /// Blocks that still reach the disk before the power is lost.
+        power_left: Option<usize>,
+        /// Whether a slot's blocks reach the disk last one first.
+        reverse_blocks: bool,
     }
 
     #[derive(Clone)]
@@ -753,6 +800,8 @@ mod tests {
                     fail_write_at: None,
                     fail_sync_at: None,
                     persist_on_sync_fail: false,
+                    power_left: None,
+                    reverse_blocks: false,
                 }),
                 GFP_KERNEL,
             )?;
@@ -790,6 +839,20 @@ mod tests {
         fn set_persist_on_sync_fail(&self, persist: bool) {
             let mut st = self.inner.lock();
             st.persist_on_sync_fail = persist;
+        }
+
+        fn cut_power_after(&self, blocks: usize, reverse: bool) {
+            let mut st = self.inner.lock();
+            st.power_left = Some(blocks);
+            st.reverse_blocks = reverse;
+        }
+
+        /// Flips one bit of a seeded record.
+        fn flip_bit(&self, slot: usize, offset: usize) {
+            let mut st = self.inner.lock();
+            if let Some(raw) = st.durable[slot].as_mut() {
+                raw[offset] ^= 1;
+            }
         }
 
         fn slot_kind(&self, slot: usize) -> u8 {
@@ -891,9 +954,23 @@ mod tests {
                 return Err(EIO);
             }
             for idx in 0..st.staged.len() {
-                if let Some(page) = st.staged[idx].take() {
-                    st.durable[idx] = Some(page);
+                let Some(mut page) = st.staged[idx].take() else {
+                    continue;
+                };
+                if let Some(left) = st.power_left {
+                    // Blocks past the cut keep what the disk held before.
+                    let blocks = SLOT_SIZE / BLOCK_SIZE;
+                    for n in left.min(blocks)..blocks {
+                        let block = if st.reverse_blocks { blocks - 1 - n } else { n };
+                        let range = block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE;
+                        match st.durable[idx].as_ref() {
+                            Some(old) => page[range.clone()].copy_from_slice(&old[range]),
+                            None => page[range].fill(0),
+                        }
+                    }
+                    st.power_left = Some(left.saturating_sub(blocks));
                 }
+                st.durable[idx] = Some(page);
             }
             if failed {
                 return Err(EIO);
@@ -928,8 +1005,14 @@ mod tests {
         assert_eq!(store.summary().2, 11);
         assert_ne!(disk.slot_kind(2), 0);
 
-        // Reopening writable right now fails closed due to the duplicate on disk.
-        assert!(Store::open_file(disk.snapshot_durable().unwrap(), true, 0).is_err());
+        // Reopening writable right now clears the older copy left on disk.
+        let interrupted = Store::open_file(disk.snapshot_durable().unwrap(), true, 0).unwrap();
+        assert_eq!(interrupted.summary().4, 1);
+        assert_eq!(interrupted.summary().5, 1);
+        assert_eq!(
+            interrupted.read(&key).unwrap().unwrap().as_slice(),
+            b"new-value"
+        );
 
         // Once storage recovers, the next write flushes PendingDelete slot 2.
         disk.set_fail_write_at(None);
@@ -1143,6 +1226,123 @@ mod tests {
         assert!(reopened.writes_enabled());
         assert_eq!(reopened.summary().4, 0);
         assert_eq!(reopened.read(&key).unwrap().unwrap().as_slice(), b"recreated");
+    }
+
+    /// Cuts the power after every block of a replacement and of a new record.
+    #[test]
+    fn test_interrupted_write_reopens_writable() {
+        let key = Key::new(3, [0x71; 16]);
+        let new_key = Key::new(3, [0x72; 16]);
+        let mut old = KVec::with_capacity(MAX_VALUE, GFP_KERNEL).unwrap();
+        old.resize(MAX_VALUE, 0xa5, GFP_KERNEL).unwrap();
+        let mut new = KVec::with_capacity(MAX_VALUE, GFP_KERNEL).unwrap();
+        new.resize(MAX_VALUE, 0x5a, GFP_KERNEL).unwrap();
+
+        for reverse in [false, true] {
+            for target in [key, new_key] {
+                let mut repaired = 0;
+                for cut in 0..=2 * SLOT_SIZE / BLOCK_SIZE {
+                    let disk = seeded_disk(key, &old).unwrap();
+                    let mut store = Store::open_file(disk.clone(), true, 0).unwrap();
+                    disk.cut_power_after(cut, reverse);
+                    let _ = store.write(&target, &new);
+
+                    let after = disk.snapshot_durable().unwrap();
+                    let mut store = Store::open_file(after.clone(), true, 0).unwrap();
+                    repaired += store.summary().5;
+                    // The whole old or the whole new value, never a mix.
+                    match store.read(&target).unwrap() {
+                        Some(value) => assert!(*value == *new || (target == key && *value == *old)),
+                        None => assert!(target == new_key),
+                    }
+                    if target == new_key {
+                        assert!(*store.read(&key).unwrap().unwrap() == *old);
+                    }
+
+                    // The disk is clean again and takes the next write.
+                    store.write(&target, b"next").unwrap();
+                    let clean =
+                        Store::open_file(after.snapshot_durable().unwrap(), true, 0).unwrap();
+                    assert_eq!((clean.summary().3, clean.summary().4), (0, 0));
+                    assert_eq!(clean.read(&target).unwrap().unwrap().as_slice(), b"next");
+                }
+                assert!(repaired > 0 || (reverse && target == new_key));
+            }
+        }
+    }
+
+    /// The shortest record that a cut can tear: one byte in a second block.
+    #[test]
+    fn test_shortest_torn_record_is_cleared() {
+        let disk = seeded_disk(Key::new(3, [0x76; 16]), b"v1").unwrap();
+        let long = [0x5a; BLOCK_SIZE - HEADER_SIZE + 1];
+        disk.seed_record(3, Key::new(3, [0x77; 16]), &long, 11)
+            .unwrap();
+        disk.flip_bit(3, PAYLOAD);
+        assert!(Store::open_file(disk.clone(), true, 0).is_ok());
+        assert_eq!((disk.slot_kind(2), disk.slot_kind(3)), (3, 0));
+    }
+
+    #[test]
+    fn test_other_damage_keeps_the_store_read_only() {
+        let key = Key::new(3, [0x73; 16]);
+        let key2 = Key::new(3, [0x74; 16]);
+        let refused = |disk: &MemoryBlock, slots: &[usize]| {
+            assert_eq!(Store::open_file(disk.clone(), true, 0).err(), Some(EIO));
+            assert!(Store::open_file(disk.clone(), false, 0).is_ok());
+            // Nothing was cleared.
+            assert!(slots.iter().all(|&slot| disk.slot_kind(slot) != 0));
+        };
+
+        // One byte more than fits into the header's block, so a cut can tear it.
+        let long = [0x5a; BLOCK_SIZE - HEADER_SIZE + 1];
+
+        // An older record went bad: it is not the last write.
+        let disk = seeded_disk(key, &long).unwrap();
+        disk.seed_record(3, key2, b"newer", 11).unwrap();
+        disk.flip_bit(2, PAYLOAD);
+        refused(&disk, &[2, 3]);
+
+        // The newest record went bad, but it is too short to be torn.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key2, &long[1..], 11).unwrap();
+        disk.flip_bit(3, PAYLOAD);
+        refused(&disk, &[2, 3]);
+
+        // Two copies, but another record was written after them.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key, b"v2", 11).unwrap();
+        disk.seed_record(4, key2, b"later", 20).unwrap();
+        refused(&disk, &[2, 3, 4]);
+
+        // Two copies with one revision: neither is the older one.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key, b"v2", 10).unwrap();
+        refused(&disk, &[2, 3]);
+
+        // A header this driver does not understand.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, Key::new(9, [0x75; 16]), &long, 11)
+            .unwrap();
+        refused(&disk, &[2, 3]);
+
+        // An older copy and a torn record, each in another format.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key, b"v2", 11).unwrap();
+        disk.flip_bit(2, 0);
+        refused(&disk, &[2, 3]);
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key2, &long, 11).unwrap();
+        disk.flip_bit(3, PAYLOAD);
+        disk.flip_bit(3, 0);
+        refused(&disk, &[2, 3]);
+
+        // More than one write leaves.
+        let disk = seeded_disk(key, b"v1").unwrap();
+        disk.seed_record(3, key, b"v2", 11).unwrap();
+        disk.seed_record(4, key2, &long, 12).unwrap();
+        disk.flip_bit(4, PAYLOAD);
+        refused(&disk, &[2, 3, 4]);
     }
 
     struct FixedExtentResolver(u64);
