@@ -396,6 +396,9 @@ void dcp_typec_note_awaited(void)
 			continue;
 		policy.follow = dcp_typec_port_follows(port);
 		dcp_fabric_snapshot_port(port, false);
+		/* A pipeline marked for a port before this one is taken by then. */
+		list_for_each_entry(route, &port->routes, port_link)
+			route->dcp->fabric.owned |= route->dcp->typec_awaited;
 		route = dcp_fabric_real_route(dcp_fabric_free_route(&port->core, &policy));
 		if (route)
 			WRITE_ONCE(route->dcp->typec_awaited, true);

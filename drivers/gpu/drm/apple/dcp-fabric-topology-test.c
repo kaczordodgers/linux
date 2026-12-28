@@ -687,9 +687,26 @@ static bool topology_awaits_drm(struct apple_dcp_typec_port *port)
 static void topology_awaited_unlist(void *data)
 {
 	struct dcp_topology_test *t = data;
+	unsigned int p;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
-	list_del(&t->port[0].link);
+	for (p = 0; p < ARRAY_SIZE(t->port); p++)
+		list_del(&t->port[p].link);
+}
+
+/* All ports listed, none with a display, the DRM device not registered yet. */
+static struct dcp_topology_test *topology_awaited_init(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	unsigned int p;
+
+	topology_drm_registered = false;
+	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_awaits_drm);
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		for (p = 0; p < ARRAY_SIZE(t->port); p++)
+			list_add_tail(&t->port[p].link, &dcp_typec_ports);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_awaited_unlist, t), 0);
+	return t;
 }
 
 /*
@@ -699,15 +716,9 @@ static void topology_awaited_unlist(void *data)
  */
 static void topology_awaited_pipeline_test(struct kunit *test)
 {
-	struct dcp_topology_test *t = topology_init(test);
+	struct dcp_topology_test *t = topology_awaited_init(test);
 	struct apple_dcp_typec_port *port = &t->port[0];
 	struct apple_dcp *awaited;
-
-	topology_drm_registered = false;
-	kunit_activate_static_stub(test, dcp_typec_awaits_drm, topology_awaits_drm);
-	scoped_guard(mutex, &dcp_typec_fabric_lock)
-		list_add_tail(&port->link, &dcp_typec_ports);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_awaited_unlist, t), 0);
 
 	guard(mutex)(&dcp_typec_fabric_lock);
 
@@ -759,6 +770,37 @@ static void topology_awaited_pipeline_test(struct kunit *test)
 	port->dp_hpd = false;
 }
 
+/* Displays that wait on two ports take two pipelines: both are spoken for. */
+static void topology_awaited_two_ports_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_awaited_init(test);
+	unsigned int p;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+
+	for (p = 0; p < 2; p++) {
+		t->port[p].dp_wanted = true;
+		t->port[p].dp_hpd = true;
+	}
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* None is left for a third display. */
+	t->port[2].dp_wanted = true;
+	t->port[2].dp_hpd = true;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->dcp[0].typec_awaited));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t->dcp[1].typec_awaited));
+
+	/* One display stays: one pipeline is free again. */
+	t->port[0].dp_hpd = false;
+	t->port[2].dp_hpd = false;
+	dcp_typec_note_awaited();
+	KUNIT_EXPECT_NE(test, READ_ONCE(t->dcp[0].typec_awaited),
+			READ_ONCE(t->dcp[1].typec_awaited));
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -770,6 +812,7 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_rgb8_only_test),
 	KUNIT_CASE(topology_sleep_release_tunnel_test),
 	KUNIT_CASE(topology_awaited_pipeline_test),
+	KUNIT_CASE(topology_awaited_two_ports_test),
 	{}
 };
 
