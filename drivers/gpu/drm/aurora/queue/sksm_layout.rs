@@ -530,18 +530,6 @@ pub(crate) struct SksmComputeLayout {
 }
 
 impl SksmComputeLayout {
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
-        Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
-    }
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn new_for_clusters(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> Self {
-        let (ctrl_base, user_base, pool_base) = Self::bases(is_m5, is_v26b123, clusters, qid);
-        let pool = SksmPoolLayout::new(is_m5, false, pool_base);
-        Self { is_m5, is_v26b123, is_hal400: false, clusters, ctrl_base, user_base, pool }
-    }
     pub(super) fn bases(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> (u64, u64, u64) {
         let slot = u64::from(qid) & 31;
         if is_m5 {
@@ -1166,6 +1154,12 @@ impl SksmPoolLayout {
     pub(super) const fn with_g18_compute_plan(mut self, chunk_demand: u32) -> Self {
         self.g18_chunks = [0, chunk_demand];
         self.g18_policy = hal400::COMPUTE_PLANNED_POLICY;
+        self
+    }
+    pub(crate) const fn with_g18_render_chunks(mut self, chunk_demand: u32) -> Self {
+        if chunk_demand > self.g18_chunks[1] {
+            self.g18_chunks = [0, chunk_demand];
+        }
         self
     }
     pub(super) fn for_spec(

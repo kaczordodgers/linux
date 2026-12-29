@@ -14,6 +14,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8152-sleep",
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
+	"apple,t6050-ultra-sleep",
 	"apple,t6050-max-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
@@ -167,16 +168,22 @@ static void apple_sleep_test_words(struct kunit *test)
 					    soc->gate_off[i].offset);
 		for (i = 0; i < soc->ngate_coprocs; i++) {
 			const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+			const char *name = g->path ?: g->compatible;
 
-			KUNIT_EXPECT_TRUE(test, g->path[0] == '/');
+			KUNIT_ASSERT_NOT_NULL_MSG(test, name, "%s: gate %d lacks a selector",
+						  c, i);
+			if (g->path)
+				KUNIT_EXPECT_EQ(test, name[0], '/');
+			else
+				KUNIT_EXPECT_NE(test, name[0], '\0');
 			if (g->ps_ro) {
 				KUNIT_EXPECT_NE(test, g->ps, 0U);
 				KUNIT_EXPECT_EQ(test, g->ps % 4, 0U);
 				KUNIT_EXPECT_FALSE_MSG(test, apple_sleep_test_has(all, g->ps),
 						       "%s: %s read-only word %#x is in ps_all",
-						       c, g->path, g->ps);
+						       c, name, g->ps);
 			} else if (g->ps) {
-				apple_sleep_test_in(test, c, g->path, all, g->ps);
+				apple_sleep_test_in(test, c, name, all, g->ps);
 			}
 		}
 	}
@@ -1634,6 +1641,55 @@ static void apple_sleep_test_disabled_gate(struct kunit *test)
 	s->gate[0].strict_unbound = false;
 	s->gate[0].must_stop = true;
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+}
+
+static void apple_sleep_test_t6050_ultra_topology(struct kunit *test)
+{
+	/* First CPU of each cluster in t6050-ultra.dtsi, in DT order. */
+	static const u64 first[] = { 0x40000, 0x40100, 0x10200, 0x41000, 0x41100, 0x11200 };
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int i, core;
+	u32 used[2] = {}, bank[2][5] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6050_ultra_sleep_soc;
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(s->soc), -EOPNOTSUPP);
+	s->cpu_start = (void __iomem *)bank[0];
+	s->cpu_start_die1 = (void __iomem *)bank[1];
+
+	for (i = 0; i < ARRAY_SIZE(first); i++) {
+		for (core = 0; core < 6; core++) {
+			u32 want[2][5] = {};
+			u64 id = first[i] + core;
+
+			KUNIT_ASSERT_EQ(test, sleep_cpu_claim(s, id, used), 0);
+			KUNIT_EXPECT_EQ(test, sleep_cpu_die(s, id), i / 3);
+			KUNIT_EXPECT_EQ(test, sleep_cpu_cluster(s, id), i % 3);
+			KUNIT_ASSERT_LT(test, t6050_cluster_id(s, id),
+					ARRAY_SIZE(s->region->cpus_down));
+			KUNIT_EXPECT_EQ(test, t6050_cluster_id(s, id), i);
+			KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, id), BIT(6 * (i % 3) + core));
+			memset(bank, 0, sizeof(bank));
+			sleep_cpu_stop_request(s, id);
+			want[i / 3][0] = BIT(6 * (i % 3) + core);
+			KUNIT_EXPECT_MEMEQ(test, bank, want, sizeof(bank));
+			sleep_cpu_start_request(s, id);
+			want[i / 3][1] = want[i / 3][0];
+			want[i / 3][2 + i % 3] = BIT(core);
+			KUNIT_EXPECT_MEMEQ(test, bank, want, sizeof(bank));
+			KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, id, used), -EEXIST);
+		}
+		KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, first[i] + 6, used), -EINVAL);
+		KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, first[i] ^ BIT(16), used), -EINVAL);
+	}
+	KUNIT_EXPECT_EQ(test, used[0], GENMASK(17, 0));
+	KUNIT_EXPECT_EQ(test, used[1], GENMASK(17, 0));
+	KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, 0x42000, used), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, 0x41300, used), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, BIT_ULL(32) | 0x41000, used), -EINVAL);
+
+	s->soc = &t6050_j716c_sleep_soc;
+	KUNIT_EXPECT_EQ(test, sleep_cpu_claim(s, 0x41000, used), -EINVAL);
 }
 
 /*
@@ -4669,6 +4725,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_plug_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_t6050_ultra_topology),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	KUNIT_CASE(apple_sleep_test_mbox_lost_veto),
