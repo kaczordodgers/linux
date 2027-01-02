@@ -25,6 +25,11 @@ static struct {
 	int unseal_calls;
 	int random_calls;
 	int exit_calls;
+	int alt_init_calls;
+	int alt_seal_calls;
+	int alt_unseal_calls;
+	int alt_random_calls;
+	int alt_exit_calls;
 	bool block_ops;
 	bool magic_ok;
 	struct tk_test_ctx *ctx;
@@ -117,6 +122,35 @@ static int tk_fake_random(unsigned char *key, size_t key_len)
 	return (int)key_len;
 }
 
+static int tk_alt_init(void)
+{
+	tk_fake.alt_init_calls++;
+	return 0;
+}
+
+static int tk_alt_seal(struct trusted_key_payload *p, char *datablob)
+{
+	tk_fake.alt_seal_calls++;
+	return 0;
+}
+
+static int tk_alt_unseal(struct trusted_key_payload *p, char *datablob)
+{
+	tk_fake.alt_unseal_calls++;
+	return 0;
+}
+
+static int tk_alt_random(unsigned char *key, size_t key_len)
+{
+	tk_fake.alt_random_calls++;
+	return (int)key_len;
+}
+
+static void tk_alt_exit(void)
+{
+	tk_fake.alt_exit_calls++;
+}
+
 static int trusted_shim_test_init(struct kunit *test)
 {
 	int ret;
@@ -169,9 +203,28 @@ static void trusted_shim_registration_rules(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sep_tk_register(tk_fake_init, tk_fake_seal,
 					      tk_fake_unseal, tk_fake_random,
 					      tk_fake_exit), 0);
-	KUNIT_EXPECT_EQ(test, sep_tk_register(tk_fake_init, tk_fake_seal,
-					      tk_fake_unseal, tk_fake_random,
-					      tk_fake_exit), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sep_tk_register(tk_alt_init, tk_alt_seal,
+					      tk_alt_unseal, tk_alt_random,
+					      tk_alt_exit), -EBUSY);
+
+	/* Failed -EBUSY registration must preserve all live callbacks. */
+	KUNIT_EXPECT_TRUE(test, rs_init == tk_fake_init);
+	KUNIT_EXPECT_TRUE(test, rs_seal == tk_fake_seal);
+	KUNIT_EXPECT_TRUE(test, rs_unseal == tk_fake_unseal);
+	KUNIT_EXPECT_TRUE(test, rs_random == tk_fake_random);
+	KUNIT_EXPECT_TRUE(test, rs_exit == tk_fake_exit);
+	KUNIT_EXPECT_EQ(test, tk_init(), 0);
+	KUNIT_EXPECT_EQ(test, tk_seal(NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, tk_unseal(NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, tk_get_random(buf, sizeof(buf)),
+			(int)sizeof(buf));
+	KUNIT_EXPECT_EQ(test, tk_fake.init_calls, 3);
+	KUNIT_EXPECT_EQ(test, tk_fake.seal_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.unseal_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.random_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.alt_init_calls + tk_fake.alt_seal_calls +
+			tk_fake.alt_unseal_calls + tk_fake.alt_random_calls +
+			tk_fake.alt_exit_calls, 0);
 
 	/* A skipped test that never acquired the slot must not tear it down. */
 	{
@@ -183,6 +236,7 @@ static void trusted_shim_registration_rules(struct kunit *test)
 
 	sep_tk_unregister();
 	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.alt_exit_calls, 0);
 	sep_tk_unregister();
 	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 1);
 }
@@ -426,8 +480,10 @@ int sep_tk_kunit_exercise_callbacks(sep_tk_init_fn init,
 	ret = sep_tk_register(init, seal, unseal, random, noop_exit);
 	if (ret == -EBUSY)
 		return 0;
+	if (ret == 0)
+		goto out_unreg;
 	if (ret != -ENODEV)
-		return ret ? ret : -EIO;
+		return ret;
 
 	/* Register with no-op init/exit so seal, unseal, random and exit run. */
 	ret = sep_tk_register(noop_init, seal, unseal, random, noop_exit);
@@ -456,11 +512,67 @@ out_unreg:
 	return ret ? ret : -EIO;
 }
 
+static void trusted_shim_exercise_callbacks_safety(struct kunit *test)
+{
+	u8 buf[16];
+
+	/*
+	 * If the first sep_tk_register() unexpectedly succeeds (ret == 0),
+	 * sep_tk_kunit_exercise_callbacks() must unregister before returning
+	 * -EIO so sep_tk_source is not left registered with noop_exit.
+	 */
+	tk_fake.init_ret = 0;
+	KUNIT_EXPECT_EQ(test,
+			sep_tk_kunit_exercise_callbacks(tk_fake_init,
+							tk_alt_init,
+							tk_fake_seal,
+							tk_fake_unseal,
+							tk_fake_random,
+							tk_fake_exit),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, tk_fake.init_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_seal(NULL, NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tk_unseal(NULL, NULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tk_get_random(buf, sizeof(buf)), -ENODEV);
+
+	/*
+	 * When a live source already holds the slot, the helper must return 0
+	 * on -EBUSY without disturbing the registered callbacks.
+	 */
+	KUNIT_ASSERT_EQ(test, sep_tk_register(tk_fake_init, tk_fake_seal,
+					      tk_fake_unseal, tk_fake_random,
+					      tk_fake_exit), 0);
+	KUNIT_EXPECT_EQ(test,
+			sep_tk_kunit_exercise_callbacks(tk_alt_init,
+							tk_alt_init,
+							tk_alt_seal,
+							tk_alt_unseal,
+							tk_alt_random,
+							tk_alt_exit),
+			0);
+	KUNIT_EXPECT_TRUE(test, rs_init == tk_fake_init);
+	KUNIT_EXPECT_TRUE(test, rs_seal == tk_fake_seal);
+	KUNIT_EXPECT_TRUE(test, rs_unseal == tk_fake_unseal);
+	KUNIT_EXPECT_TRUE(test, rs_random == tk_fake_random);
+	KUNIT_EXPECT_TRUE(test, rs_exit == tk_fake_exit);
+	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_seal(NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, tk_fake.seal_calls, 1);
+	KUNIT_EXPECT_EQ(test, tk_fake.alt_init_calls + tk_fake.alt_seal_calls +
+			tk_fake.alt_unseal_calls + tk_fake.alt_random_calls +
+			tk_fake.alt_exit_calls, 0);
+
+	sep_tk_unregister();
+	KUNIT_EXPECT_EQ(test, tk_fake.exit_calls, 2);
+}
+
 static struct kunit_case trusted_shim_test_cases[] = {
 	KUNIT_CASE(trusted_shim_registration_rules),
 	KUNIT_CASE(trusted_shim_options_and_unregistered),
 	KUNIT_CASE(trusted_shim_unregister_drains_inflight_ops),
 	KUNIT_CASE(trusted_shim_keyring_lockdep_roundtrip),
+	KUNIT_CASE(trusted_shim_exercise_callbacks_safety),
 	{}
 };
 

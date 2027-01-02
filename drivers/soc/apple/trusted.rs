@@ -476,10 +476,18 @@ mod tests {
 
         unsafe extern "C" fn noop_exit() {}
 
+        // A live SEP instance owns `SEP` and the shim's callbacks; calling
+        // `tk_seal(NULL, NULL)` / `tk_unseal(NULL, NULL)` while `SEP` is set
+        // would dereference the NULL payload pointer.
+        if !SEP.load(Ordering::Acquire).is_null() {
+            return;
+        }
+
         // SAFETY: test-only helper in trusted_shim_test.c registers these
         // callbacks and invokes them through the C shim's indirect pointers,
-        // exercising kCFI type checks under CONFIG_CFI. With SEP unset, every
-        // callback returns -ENODEV without dereferencing the payload pointer.
+        // exercising kCFI type checks under CONFIG_CFI. `SEP` is null above,
+        // so every callback returns -ENODEV without dereferencing the payload
+        // pointer.
         let rc = unsafe {
             sep_tk_kunit_exercise_callbacks(
                 tk_init,
